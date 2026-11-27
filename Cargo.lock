@@ -187,6 +187,7 @@ dependencies = [
  "nanocode-io",
  "nanocode-platform",
  "nanocode-process-contracts",
+ "nanocode-scope",
  "nanocode-store-jsonl",
  "nanocode-subagents",
  "nanocode-sync",
@@ -208,6 +209,7 @@ dependencies = [
  "nanocode-digest",
  "nanocode-durability",
  "nanocode-platform",
+ "nanocode-scope",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-tool-contracts",
@@ -1162,6 +1164,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-scope"
+version = "0.7.0"
+dependencies = [
+ "nanocode-digest",
+ "nanocode-durability-core",
+ "nanocode-partitions",
+ "nanocode-platform",
+ "nanocode-sync",
+ "nanocode-turnlog",
+ "serde_json",
+]
+
+[[package]]
 name = "nanocode-scoped-api"
 version = "0.7.0"
 dependencies = [
@@ -1194,6 +1209,7 @@ dependencies = [
  "graviola",
  "nanocode",
  "nanocode-agent-core",
+ "nanocode-backend-antigravity",
  "nanocode-backend-codex",
  "nanocode-board",
  "nanocode-board-sync",
@@ -1224,12 +1240,14 @@ dependencies = [
  "nanocode-python-data",
  "nanocode-repo-cache",
  "nanocode-sandbox",
+ "nanocode-scope",
  "nanocode-shell",
  "nanocode-store-sql",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tls",
+ "nanocode-tool-provider",
  "nanocode-tool-runtime",
  "nanocode-trace",
  "nanocode-turnlog",

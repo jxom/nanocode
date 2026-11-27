@@ -151,8 +151,11 @@ pub fn session_store<S: durability::StateStore + 'static>(
 
 pub mod turnlog {
     pub use nanocode_agent::{
-        Exported, Fire, Heard, Imported, OneLog, OneLogJournals, OneLogStore, Policy, WakeError,
-        facts_sim, import_sim,
+        Done, Exported, FinishedFilter, Fire, Found, Heard, Imported, Job, KeptFact, Moved, OneLog,
+        OneLogJournals, OneLogOver, OneLogStore, Policy, Probe, Probes, Probing, Staged,
+        ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals, ThreadLog, ThreadLogs,
+        ThreadPolicy, ThreadReply, ThreadState, ThreadStore, ThreadTurns, ThreadWakes, WakeError,
+        Window, facts_sim, import_sim, thread_history, thread_scope_sim,
     };
     pub use nanocode_tool_runtime::effects::{EffectCall, EffectGate};
     pub use nanocode_turnlog::*;
@@ -194,12 +197,21 @@ pub use nanocode_subagents::{
     AgentContext, AgentDescriptor, AgentId, AgentMessageUpdate, AgentStatus, AgentUpdate,
     RunningSubagents, ScopedAgentUpdate, SubagentCompletion, SubagentControl, SubagentRuntimeId,
 };
-pub type Defaults = nanocode_agent_host::Defaults<CodexHarness, ClaudeHarness>;
+pub type Defaults =
+    nanocode_agent_host::Defaults<CodexHarness, ClaudeHarness, antigravity::AntigravityHarness>;
 pub type Nanocode = nanocode_agent::Runtime<Defaults>;
 pub use nanocode_agent::{AgentRuntime, CheckpointFormats, Runtime, RuntimeBuilder};
 pub use nanocode_agent_config::configuration::{RuntimeBackend, RuntimeDefaults};
-pub type ClaudeDefaults = nanocode_agent_host::Defaults<Absent<ClaudeHarness>, ClaudeHarness>;
-pub type CodexDefaults = nanocode_agent_host::Defaults<CodexHarness, Absent<CodexHarness>>;
+pub type ClaudeDefaults = nanocode_agent_host::Defaults<
+    Absent<ClaudeHarness>,
+    ClaudeHarness,
+    antigravity::AntigravityHarness,
+>;
+pub type CodexDefaults = nanocode_agent_host::Defaults<
+    CodexHarness,
+    Absent<CodexHarness>,
+    antigravity::AntigravityHarness,
+>;
 
 pub enum Absent<F> {
     Never(
@@ -269,6 +281,8 @@ pub use nanocode_agent::{
     DurableOutcome, EventSink, PromptRejection, SessionEvent, SessionEvents, SpawnBuilder,
     SubagentUpdates, Unselected, admit_prompt,
 };
+
+pub use nanocode_scope as scope;
 
 pub mod session_host {
     pub use nanocode_agent::{

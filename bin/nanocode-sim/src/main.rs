@@ -1,6 +1,7 @@
 mod agents;
 #[cfg(unix)]
 mod alloc;
+mod antigravitydurable;
 mod backendfacts;
 mod board;
 mod board_brief;
@@ -48,6 +49,17 @@ mod longthread;
 mod machines;
 mod memory;
 mod kvlease;
+mod scope;
+mod threadlegacy;
+mod threadjournals;
+mod threadscope;
+mod threadholds;
+mod threadstore;
+mod threadturns;
+mod threadcompat;
+mod threadimport;
+mod threadover;
+mod threadwakes;
 mod migrated;
 mod model;
 mod mpp;
@@ -58,19 +70,23 @@ mod onelogfacts;
 mod partitions;
 mod pgpool;
 mod plog;
+mod refusals;
 mod repocache;
 mod requestclose;
 mod resident;
 mod rng;
+mod scans;
 mod scale;
 mod scripted;
 mod secrets;
 mod server;
 mod simulate;
 mod slog;
+mod append;
 mod socket;
 mod stall;
 mod steercarry;
+mod steerorder;
 mod store;
 mod streams;
 mod sync;
@@ -93,6 +109,7 @@ use std::{collections::BTreeMap, ops::Range, process::ExitCode};
 
 use crate::{
     agents::{AgentStats, AgentsMutation},
+    antigravitydurable::{AntigravityMutation, AntigravityStats},
     backendfacts::BackendFactsMutation,
     board::{BoardMutation, BoardStats},
     board_brief::{BriefMutation as BoardBriefMutation, BriefStats as BoardBriefStats},
@@ -114,6 +131,8 @@ use crate::{
     holds::{HoldsMutation, HoldsStats},
     migrated::{MigratedMutation, MigratedStats},
     kvlease::{KvLeaseMutation, KvLeaseStats},
+    scope::{ScopeMutation, ScopeStats},
+    threadscope::{ThreadScopeMutation, ThreadScopeStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
     imports::{ImportsMutation, ImportsStats},
@@ -137,6 +156,7 @@ use crate::{
     secrets::{SecretsMutation, SecretsStats},
     simulate::{Options, run_seed},
     slog::{SlogMutation, SlogStats},
+    append::{AppendMutation, AppendStats},
     steercarry::{CarryMutation, CarryStats},
     store::Mutation,
     streams::{StreamsMutation, StreamsStats},
@@ -175,6 +195,7 @@ enum Scenario {
     LongThread,
     RequestClose,
     SteerCarry,
+    AntigravityDurable,
     InboxStress,
     Capture,
     Executor,
@@ -212,9 +233,12 @@ enum Scenario {
     HeldAwait,
     Holds,
     Slog,
+    Append,
     OneLogFacts,
     Migrated,
     KvLease,
+    Scope,
+    ThreadScope,
     PgPool,
 }
 
@@ -260,6 +284,7 @@ struct Args {
     dispatcher: DispatcherMutation,
     board_steer: BoardSteerMutation,
     steer_carry: CarryMutation,
+    antigravity_durable: AntigravityMutation,
     board_brief: BoardBriefMutation,
     workspace_fs: WorkspaceFsMutation,
     repo_cache: RepoCacheMutation,
@@ -278,9 +303,12 @@ struct Args {
     held_await: HeldAwaitMutation,
     holds: HoldsMutation,
     slog: SlogMutation,
+    append: AppendMutation,
     one_log_facts: OneLogFactsMutation,
     migrated: MigratedMutation,
     kv_lease: KvLeaseMutation,
+    scope: ScopeMutation,
+    thread_scope: ThreadScopeMutation,
     pg_pool: PgPoolMutation,
     #[cfg(unix)]
     alloc: alloc::AllocMutation,
@@ -296,7 +324,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|request_close|steer_carry|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|one_log_facts|migrated|kv_lease|pg_pool] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario store|agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|hands|cell_calls|long_thread|request_close|steer_carry|antigravity_durable|inbox_stress|capture|executor|dns|board|board_shards|controlplane|cost|plog|secrets|wakes|imports|facts|backend_facts|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|gc_unwind|interp_drop|held_await|holds|slog|append|one_log_facts|migrated|kv_lease|scope|thread_scope|pg_pool] [--ops N] [--twice] [--seed-lines] [--jobs N] [--mutation {}] [--records content|slots] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy reference|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|kv|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -340,9 +368,12 @@ fn usage() -> ExitCode {
        held_await: [--mutation {}]
        holds: [--mutation {}]
        slog: [--mutation {}]
+       append: [--mutation {}]
        one_log_facts: [--mutation {}]
        migrated: [--mutation {}]
        kv_lease: [--mutation {}]
+       scope: [--mutation {}]
+       thread_scope: [--mutation {}]
        pg_pool: [--mutation {}]",
         Mutation::names(),
         TurnMutation::names(),
@@ -389,9 +420,12 @@ fn usage() -> ExitCode {
         HeldAwaitMutation::names(),
         HoldsMutation::names(),
         SlogMutation::names(),
+        AppendMutation::names(),
         OneLogFactsMutation::names(),
         MigratedMutation::names(),
         KvLeaseMutation::names(),
+        ScopeMutation::names(),
+        ThreadScopeMutation::names(),
         PgPoolMutation::names()
     );
     ExitCode::from(2)
@@ -467,6 +501,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut dispatcher = DispatcherMutation::NONE;
     let mut board_steer = BoardSteerMutation::None;
     let mut steer_carry = CarryMutation::None;
+    let mut antigravity_durable = AntigravityMutation::None;
     let mut board_brief = BoardBriefMutation::None;
     let mut workspace_fs = WorkspaceFsMutation::None;
     let mut repo_cache = RepoCacheMutation::None;
@@ -485,9 +520,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut held_await = HeldAwaitMutation::None;
     let mut holds = HoldsMutation::None;
     let mut slog = SlogMutation::None;
+    let mut append = AppendMutation::None;
     let mut one_log_facts = OneLogFactsMutation::None;
     let mut migrated = MigratedMutation::None;
     let mut kv_lease = KvLeaseMutation::None;
+    let mut scope = ScopeMutation::NONE;
+    let mut thread_scope = ThreadScopeMutation::NONE;
     let mut pg_pool = PgPoolMutation::None;
     #[cfg(unix)]
     let mut capture = capture::CaptureMutation::None;
@@ -562,6 +600,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "long_thread" => Scenario::LongThread,
                     "request_close" => Scenario::RequestClose,
                     "steer_carry" => Scenario::SteerCarry,
+                    "antigravity_durable" => Scenario::AntigravityDurable,
                     "inbox_stress" => Scenario::InboxStress,
                     "executor" => Scenario::Executor,
                     "board" => Scenario::Board,
@@ -598,9 +637,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "holds" => Scenario::Holds,
                     "pg_pool" => Scenario::PgPool,
                     "slog" => Scenario::Slog,
+                    "append" => Scenario::Append,
                     "one_log_facts" => Scenario::OneLogFacts,
                     "migrated" => Scenario::Migrated,
                     "kv_lease" => Scenario::KvLease,
+                    "scope" => Scenario::Scope,
+                    "thread_scope" => Scenario::ThreadScope,
                     #[cfg(unix)]
                     "capture" => Scenario::Capture,
                     #[cfg(target_os = "linux")]
@@ -646,6 +688,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Executor, Some(name)) => tasks = TasksMutation::parse(name)?,
         (Scenario::RequestClose, Some(_)) => return None,
         (Scenario::SteerCarry, Some(name)) => steer_carry = CarryMutation::parse(name)?,
+        (Scenario::AntigravityDurable, Some(name)) => {
+            antigravity_durable = AntigravityMutation::parse(name)?;
+        }
         (Scenario::InboxStress, Some(_)) => return None,
         (Scenario::Board, Some(name)) => board = BoardMutation::parse(name)?,
         (Scenario::Controlplane, Some(name)) => {
@@ -691,8 +736,13 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Holds, Some(name)) => holds = HoldsMutation::parse(name)?,
         (Scenario::Migrated, Some(name)) => migrated = MigratedMutation::parse(name)?,
         (Scenario::KvLease, Some(name)) => kv_lease = KvLeaseMutation::parse(name)?,
+        (Scenario::Scope, Some(name)) => scope = ScopeMutation::parse(name)?,
+        (Scenario::ThreadScope, Some(name)) => {
+            thread_scope = ThreadScopeMutation::parse(name)?;
+        }
         (Scenario::PgPool, Some(name)) => pg_pool = PgPoolMutation::parse(name)?,
         (Scenario::Slog, Some(name)) => slog = SlogMutation::parse(name)?,
+        (Scenario::Append, Some(name)) => append = AppendMutation::parse(name)?,
         (Scenario::OneLogFacts, Some(name)) => {
             one_log_facts = OneLogFactsMutation::parse(name)?;
         }
@@ -762,6 +812,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         dispatcher,
         board_steer,
         steer_carry,
+        antigravity_durable,
         board_brief,
         workspace_fs,
         repo_cache,
@@ -780,9 +831,12 @@ fn parse_args(args: &[String]) -> Option<Args> {
         held_await,
         holds,
         slog,
+        append,
         one_log_facts,
         migrated,
         kv_lease,
+        scope,
+        thread_scope,
         pg_pool,
         #[cfg(unix)]
         alloc,
@@ -847,6 +901,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::SteerCarry {
         return steercarry::replay(seed, args.steer_carry);
+    }
+    if args.scenario == Scenario::AntigravityDurable {
+        return antigravitydurable::replay(seed, args.antigravity_durable);
     }
     if args.scenario == Scenario::InboxStress {
         return inboxstress::replay(seed);
@@ -943,11 +1000,20 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::KvLease {
         return kvlease::replay(seed, args.kv_lease);
     }
+    if args.scenario == Scenario::Scope {
+        return scope::replay(seed, args.scope);
+    }
+    if args.scenario == Scenario::ThreadScope {
+        return threadscope::replay(seed, args.thread_scope);
+    }
     if args.scenario == Scenario::PgPool {
         return pgpool::replay(seed, args.pg_pool);
     }
     if args.scenario == Scenario::Slog {
         return slog::replay(seed, args.slog);
+    }
+    if args.scenario == Scenario::Append {
+        return append::replay(seed, args.append);
     }
     if args.scenario == Scenario::OneLogFacts {
         return onelogfacts::replay(seed, args.one_log_facts);
@@ -1326,6 +1392,7 @@ fn mutations() -> ExitCode {
     add("dispatcher", DispatcherMutation::names());
     add("board_steer", BoardSteerMutation::names());
     add("steer_carry", CarryMutation::names());
+    add("antigravity_durable", AntigravityMutation::names());
     add("board_brief", BoardBriefMutation::names());
     add("workspace_fs", WorkspaceFsMutation::names());
     add("repo_cache", RepoCacheMutation::names());
@@ -1344,9 +1411,12 @@ fn mutations() -> ExitCode {
     add("held_await", HeldAwaitMutation::names());
     add("holds", HoldsMutation::names());
     add("slog", SlogMutation::names());
+    add("append", AppendMutation::names());
     add("one_log_facts", OneLogFactsMutation::names());
     add("migrated", MigratedMutation::names());
     add("kv_lease", KvLeaseMutation::names());
+    add("scope", ScopeMutation::names());
+    add("thread_scope", ThreadScopeMutation::names());
     add("pg_pool", PgPoolMutation::names());
     #[cfg(unix)]
     {
@@ -1398,6 +1468,7 @@ struct Totals {
     long_thread_totals: LongThreadStats,
     request_close_totals: RequestCloseStats,
     steer_carry_totals: CarryStats,
+    antigravity_durable_totals: AntigravityStats,
     inbox_stress_totals: InboxStressStats,
     tasks_totals: TasksStats,
     board_totals: BoardStats,
@@ -1431,9 +1502,12 @@ struct Totals {
     held_await_totals: HeldAwaitStats,
     holds_totals: HoldsStats,
     slog_totals: SlogStats,
+    append_totals: AppendStats,
     one_log_facts_totals: OneLogFactsStats,
     migrated_totals: MigratedStats,
     kv_lease_totals: KvLeaseStats,
+    scope_totals: ScopeStats,
+    thread_scope_totals: ThreadScopeStats,
     pg_pool_totals: PgPoolStats,
     #[cfg(unix)]
     capture_totals: capture::CaptureStats,
@@ -1462,6 +1536,8 @@ impl Totals {
         self.long_thread_totals.add(&other.long_thread_totals);
         self.request_close_totals.add(&other.request_close_totals);
         self.steer_carry_totals.add(&other.steer_carry_totals);
+        self.antigravity_durable_totals
+            .add(&other.antigravity_durable_totals);
         self.inbox_stress_totals.add(&other.inbox_stress_totals);
         self.tasks_totals.add(&other.tasks_totals);
         self.board_totals.add(&other.board_totals);
@@ -1497,9 +1573,12 @@ impl Totals {
         self.held_await_totals.add(&other.held_await_totals);
         self.holds_totals.add(&other.holds_totals);
         self.slog_totals.add(&other.slog_totals);
+        self.append_totals.add(&other.append_totals);
         self.one_log_facts_totals.add(&other.one_log_facts_totals);
         self.migrated_totals.add(&other.migrated_totals);
         self.kv_lease_totals.add(&other.kv_lease_totals);
+        self.scope_totals.add(&other.scope_totals);
+        self.thread_scope_totals.add(&other.thread_scope_totals);
         self.pg_pool_totals.add(&other.pg_pool_totals);
         #[cfg(unix)]
         self.capture_totals.add(&other.capture_totals);
@@ -1590,6 +1669,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.steer_carry_totals,
+        ),
+        Scenario::AntigravityDurable => antigravitydurable::judge(
+            seed,
+            args.antigravity_durable,
+            args.twice,
+            args.options.verbose,
+            &mut totals.antigravity_durable_totals,
         ),
         Scenario::InboxStress => inboxstress::judge(
             seed,
@@ -1815,6 +1901,20 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.kv_lease_totals,
         ),
+        Scenario::Scope => scope::judge(
+            seed,
+            args.scope,
+            args.twice,
+            args.options.verbose,
+            &mut totals.scope_totals,
+        ),
+        Scenario::ThreadScope => threadscope::judge(
+            seed,
+            args.thread_scope,
+            args.twice,
+            args.options.verbose,
+            &mut totals.thread_scope_totals,
+        ),
         Scenario::Migrated => migrated::judge(
             seed,
             args.migrated,
@@ -1863,6 +1963,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.slog_totals,
+        ),
+        Scenario::Append => append::judge(
+            seed,
+            args.append,
+            args.twice,
+            args.options.verbose,
+            &mut totals.append_totals,
         ),
         Scenario::OneLogFacts => onelogfacts::judge(
             seed,
@@ -2066,6 +2173,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Dispatcher && args.dispatcher != DispatcherMutation::NONE)
         || (args.scenario == Scenario::BoardSteer && args.board_steer != BoardSteerMutation::None)
         || (args.scenario == Scenario::SteerCarry && args.steer_carry != CarryMutation::None)
+        || (args.scenario == Scenario::AntigravityDurable
+            && args.antigravity_durable != AntigravityMutation::None)
         || (args.scenario == Scenario::BoardBrief && args.board_brief != BoardBriefMutation::None)
         || (args.scenario == Scenario::WorkspaceFs
             && args.workspace_fs != WorkspaceFsMutation::None)
@@ -2085,8 +2194,12 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Holds && args.holds != HoldsMutation::None)
         || (args.scenario == Scenario::Migrated && args.migrated != MigratedMutation::None)
         || (args.scenario == Scenario::KvLease && args.kv_lease != KvLeaseMutation::None)
+        || (args.scenario == Scenario::Scope && args.scope != ScopeMutation::NONE)
+        || (args.scenario == Scenario::ThreadScope
+            && args.thread_scope != ThreadScopeMutation::NONE)
         || (args.scenario == Scenario::PgPool && args.pg_pool != PgPoolMutation::None)
         || (args.scenario == Scenario::Slog && args.slog != SlogMutation::None)
+        || (args.scenario == Scenario::Append && args.append != AppendMutation::None)
         || (args.scenario == Scenario::OneLogFacts
             && args.one_log_facts != OneLogFactsMutation::None)
         || alloc_experiment(&args);
@@ -2152,6 +2265,7 @@ fn main() -> ExitCode {
         long_thread_totals,
         request_close_totals,
         steer_carry_totals,
+        antigravity_durable_totals,
         inbox_stress_totals,
         tasks_totals,
         board_totals,
@@ -2185,9 +2299,12 @@ fn main() -> ExitCode {
         held_await_totals,
         holds_totals,
         slog_totals,
+        append_totals,
         one_log_facts_totals,
         migrated_totals,
         kv_lease_totals,
+        scope_totals,
+        thread_scope_totals,
         pg_pool_totals,
         #[cfg(unix)]
         capture_totals,
@@ -2281,6 +2398,16 @@ fn main() -> ExitCode {
             args.twice,
             args.steer_carry,
             &steer_carry_totals,
+        );
+    }
+    if args.scenario == Scenario::AntigravityDurable {
+        return antigravitydurable::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.antigravity_durable,
+            &antigravity_durable_totals,
         );
     }
     if args.scenario == Scenario::InboxStress {
@@ -2558,6 +2685,26 @@ fn main() -> ExitCode {
             &nested_meta_totals,
         );
     }
+    if args.scenario == Scenario::Scope {
+        return scope::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.scope,
+            &scope_totals,
+        );
+    }
+    if args.scenario == Scenario::ThreadScope {
+        return threadscope::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.thread_scope,
+            &thread_scope_totals,
+        );
+    }
     if args.scenario == Scenario::KvLease {
         return kvlease::report(
             &args.seeds,
@@ -2626,6 +2773,16 @@ fn main() -> ExitCode {
             args.twice,
             args.slog,
             &slog_totals,
+        );
+    }
+    if args.scenario == Scenario::Append {
+        return append::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.append,
+            &append_totals,
         );
     }
     if args.scenario == Scenario::Holds {

@@ -14,13 +14,13 @@ use serde_json::value::RawValue;
 
 use crate::{ArmedWake, EffectClass, Hold, Outcome, Record, Status, Wakes};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Checkpoint {
     pub payload: String,
     pub revision: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Event {
     pub at: u64,
     pub event: Box<RawValue>,
@@ -28,7 +28,7 @@ pub struct Event {
     pub turn: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OpenCall {
     pub effect: EffectClass,
     pub input: Box<RawValue>,
@@ -43,7 +43,7 @@ pub struct Segment {
     pub row: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Retry {
     pub attempts: u64,
     pub error: String,
@@ -51,7 +51,7 @@ pub struct Retry {
     pub retry_at: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Phase {
     Finished {
         last: u64,
@@ -190,6 +190,7 @@ pub struct Retired {
 
 pub const RETIRED_KEY: &str = "$turnlog_retired";
 pub const FOLD_SNAPSHOT_KEY: &str = "$fold_snapshot";
+pub const UNPINNED_RECOVERY_ROW: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -245,13 +246,13 @@ fn outcome_of(code: &str) -> Option<Outcome> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Recovered {
     pub at: Option<u64>,
     pub attempt: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Turn {
     pub digest: String,
     pub edits: BTreeMap<String, String>,
@@ -791,6 +792,14 @@ impl Fold {
     #[must_use]
     pub fn resident_owners(&self) -> usize {
         self.owners.len()
+    }
+
+    pub(crate) fn cold_owners(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .filter(|(_, state)| matches!(state, Owner::Cold { .. }))
+            .map(|(owner, _)| owner.clone())
+            .collect()
     }
 
     pub(crate) fn cold(&self, owner: &str) -> Option<&[Section]> {
@@ -1356,6 +1365,10 @@ impl Fold {
         }
     }
 
+    pub(crate) fn keyframe(&self, row: u64) -> Option<u64> {
+        self.chains.get(&row).copied()
+    }
+
     pub(crate) fn chains_of(&self, groups: &BTreeMap<u64, (u64, u64)>) -> Vec<(u64, u64)> {
         self.chains
             .iter()
@@ -1679,6 +1692,33 @@ impl Fold {
     #[must_use]
     pub const fn hot_bytes(&self) -> usize {
         self.hot_bytes
+    }
+
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let stored = self
+            .stored
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum::<usize>();
+        let hosts = self
+            .hosts
+            .iter()
+            .map(|(key, value)| key.len() + value.get().len())
+            .sum::<usize>();
+        let checkpoints = self
+            .checkpoints
+            .values()
+            .map(|checkpoint| checkpoint.payload.len())
+            .sum::<usize>();
+        let updates = self
+            .cells
+            .values()
+            .chain(self.models.values())
+            .flatten()
+            .map(|update| update.get().len())
+            .sum::<usize>();
+        stored + hosts + checkpoints + updates + self.hot_bytes
     }
 
     #[must_use]
@@ -2166,6 +2206,29 @@ impl Fold {
     #[must_use]
     pub fn host(&self, key: &str) -> Option<&RawValue> {
         self.hosts.get(key).map(AsRef::as_ref)
+    }
+
+    pub fn hosts(&self) -> impl Iterator<Item = (&str, &RawValue)> {
+        self.hosts
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_ref()))
+    }
+
+    pub fn stored_all(&self) -> impl Iterator<Item = (&str, &str)> {
+        let dead = self
+            .dead
+            .iter()
+            .filter(|(key, _)| !self.stored.contains_key(*key));
+        self.stored
+            .iter()
+            .chain(dead)
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
+    pub fn models_all(&self) -> impl Iterator<Item = (&str, &[Box<RawValue>])> {
+        self.models
+            .iter()
+            .map(|(turn, responses)| (turn.as_str(), responses.as_slice()))
     }
 
     pub fn cells(&self) -> impl Iterator<Item = (&str, u64, &[Box<RawValue>])> {
@@ -3153,8 +3216,14 @@ impl Fold {
                 }))?,
             }
             if let Some(recovered) = turn.recovered {
+                let at = match recovered.at {
+                    None if !crate::sim::mutated(crate::sim::Mutation::SnapshotResetsRecovery) => {
+                        Some(UNPINNED_RECOVERY_ROW)
+                    }
+                    at => at,
+                };
                 take(Record::Recovery {
-                    at: recovered.at,
+                    at,
                     attempt: recovered.attempt,
                     turn: turn.id.clone(),
                     unknown: Vec::new(),
@@ -3242,7 +3311,8 @@ impl Fold {
     }
 }
 
-fn internal_host(key: &str) -> bool {
+#[must_use]
+pub fn internal_host(key: &str) -> bool {
     key == RETIRED_KEY || key == FOLD_SNAPSHOT_KEY || cached_state_of(key).is_some()
 }
 

@@ -38,6 +38,7 @@ use crate::{
         TurnRecord, TurnRetry, TurnState, edited, now, submission_digest,
     },
     stored_event::Stored,
+    thread_scope::sim as thread_scope_sim,
     turn_inbox::Envelope,
     turn_log::{EventLog, Logged, Recording, TurnLog},
 };
@@ -45,16 +46,19 @@ use crate::{
 mod export;
 mod facts;
 mod import;
-mod shared;
+mod over;
+pub(crate) mod shared;
 mod wakes;
 
 pub use export::Exported;
 pub use facts::sim as facts_sim;
+pub(crate) use facts::{Owners, Scope as FactScope, UNKNOWN_OUTCOME, in_scope, unknown_outcome};
 pub use import::{Imported, sim as import_sim};
+pub use over::OneLogOver;
 pub use wakes::{Fire, Heard, WakeError};
 
-const TOOLS_MARK: &str = "$nanocode_tools";
-const STORED_MARK: &str = "$nanocode_stored";
+pub(crate) const TOOLS_MARK: &str = "$nanocode_tools";
+pub(crate) const STORED_MARK: &str = "$nanocode_stored";
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -101,6 +105,7 @@ pub struct OneLog {
     owed: Atom<bool>,
     owners: Atom<nanocode_sync::Map<String, OwnerToken>>,
     recovering: Atom<BTreeSet<String>>,
+    remembered: Atom<BTreeMap<(String, bool), Arc<crate::durability::facts::Snapshot>>>,
     resolved: Atom<BTreeSet<String>>,
     restarts: u64,
     this: Weak<Self>,
@@ -120,20 +125,20 @@ pub struct OneLogStore(Arc<OneLog>);
 pub struct OneLogJournals(Arc<OneLog>);
 
 #[derive(Serialize)]
-struct Lifecycle<'a> {
+pub(crate) struct Lifecycle<'a> {
     #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
+    pub(crate) kind: &'static str,
+    pub(crate) request_id: &'a str,
 }
 
 #[derive(Serialize)]
-struct Finished<'a> {
+pub(crate) struct Finished<'a> {
     #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-    status: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) request_id: &'a str,
+    pub(crate) status: &'static str,
     #[serde(flatten)]
-    fields: &'a Map<String, Value>,
+    pub(crate) fields: &'a Map<String, Value>,
 }
 
 #[derive(Serialize)]
@@ -146,29 +151,63 @@ struct Replacement<'a> {
 }
 
 #[derive(Serialize)]
-struct Retrying<'a> {
+pub(crate) struct Retrying<'a> {
     #[serde(rename = "type")]
-    tag: &'static str,
-    request_id: &'a str,
-    error: &'a str,
-    kind: &'a str,
-    attempts: u64,
-    retry_at: u64,
+    pub(crate) tag: &'static str,
+    pub(crate) request_id: &'a str,
+    pub(crate) error: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) attempts: u64,
+    pub(crate) retry_at: u64,
 }
 
 fn encoding(error: serde_json::Error) -> StoreError {
     StoreError::NotCommitted(format!("encode turn log record: {error}"))
 }
 
-fn raw(value: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
+pub(crate) fn raw(value: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
     serde_json::value::to_raw_value(value).map_err(encoding)
+}
+
+fn restored(
+    fold: &nanocode_turnlog::Fold,
+    session: &str,
+    whole: &BTreeSet<u64>,
+    shared: &[String],
+) {
+    let (mut cells, mut finished, mut updates, mut finished_updates) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for (_, cell, held) in fold.cells_of(Some(session)) {
+        let bytes = held
+            .iter()
+            .map(|update| update.get().len() as u64)
+            .sum::<u64>();
+        cells += 1;
+        updates += bytes;
+        if !whole.contains(&cell) {
+            finished += 1;
+            finished_updates += bytes;
+        }
+    }
+    let results = shared
+        .iter()
+        .filter_map(|key| fold.stored(key))
+        .map(|value| value.len() as u64)
+        .sum::<u64>();
+    nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+        monotonic_counter.nc.cells.restored = cells,
+        monotonic_counter.nc.cells.restored_finished = finished,
+        monotonic_counter.nc.cells.restored_results = shared.len() as u64,
+        histogram.nc.cells.restore_update_bytes = updates,
+        histogram.nc.cells.restore_finished_update_bytes = finished_updates,
+        histogram.nc.cells.restore_result_bytes = results
+    });
 }
 
 fn invalid(detail: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!("turn log state is invalid: {detail}"))
 }
 
-const fn outcome(state: TurnState) -> Option<Outcome> {
+pub(crate) const fn outcome(state: TurnState) -> Option<Outcome> {
     match state {
         TurnState::Cancelled => Some(Outcome::Cancelled),
         TurnState::Completed => Some(Outcome::Completed),
@@ -241,7 +280,7 @@ fn retired_record(
     })
 }
 
-fn record_of(turn: &Turn) -> Result<TurnRecord, StoreError> {
+pub(crate) fn record_of(turn: &Turn) -> Result<TurnRecord, StoreError> {
     let prompt = || {
         serde_json::from_str::<Prompt>(turn.prompt.get())
             .map(Some)
@@ -304,7 +343,12 @@ fn record_of(turn: &Turn) -> Result<TurnRecord, StoreError> {
     })
 }
 
-fn logged(seq: u64, request_id: Option<&str>, at: u64, event: Box<RawValue>) -> LoggedEvent {
+pub(crate) fn logged(
+    seq: u64,
+    request_id: Option<&str>,
+    at: u64,
+    event: Box<RawValue>,
+) -> LoggedEvent {
     LoggedEvent {
         seq,
         request_id: request_id.map(str::to_owned),
@@ -373,7 +417,7 @@ fn status_fact(turn: &str, status: TurnStatus) -> RuntimeFact {
     })
 }
 
-const fn fact_outcome(outcome: Outcome) -> FactOutcome {
+pub(crate) const fn fact_outcome(outcome: Outcome) -> FactOutcome {
     match outcome {
         Outcome::Cancelled => FactOutcome::Cancelled,
         Outcome::Completed => FactOutcome::Completed,
@@ -381,7 +425,7 @@ const fn fact_outcome(outcome: Outcome) -> FactOutcome {
     }
 }
 
-fn stored_key(state: &str, key: &str) -> String {
+pub(crate) fn stored_key(state: &str, key: &str) -> String {
     format!("{state}\n{key}")
 }
 
@@ -439,6 +483,32 @@ async fn retried(
     )?;
     let record = writing.fold().turn(request_id).map(record_of).transpose()?;
     Ok(Some(record.map(|record| (record, event))))
+}
+
+pub(crate) type Encoded = Vec<(Option<Box<RawValue>>, Box<RawValue>, Option<String>)>;
+
+pub(crate) fn encoded(recording: &Recording<'_>) -> Result<Encoded, String> {
+    let mut encoded = Vec::with_capacity(recording.events.len());
+    for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
+        let stored = if telemetry(event) {
+            None
+        } else {
+            Some(
+                serde_json::value::to_raw_value(&Stored {
+                    event,
+                    compact: None,
+                })
+                .map_err(|error| format!("encode agent event: {error}"))?,
+            )
+        };
+        let live = serde_json::value::to_raw_value(&Envelope {
+            event,
+            annotation: recording.annotation,
+        })
+        .map_err(|error| format!("encode agent event: {error}"))?;
+        encoded.push((stored, live, request_id.clone()));
+    }
+    Ok(encoded)
 }
 
 fn upgraded(this: &Weak<OneLog>) -> Arc<OneLog> {
@@ -499,6 +569,7 @@ impl OneLog {
             owed: Atom::new(false),
             owners: Atom::default(),
             recovering: Atom::new(recovering),
+            remembered: Atom::default(),
             resolved: Atom::default(),
             restarts: policy.restarts,
             retired_max: policy.retired_max,
@@ -591,6 +662,20 @@ impl OneLog {
         self.log.stats().await
     }
 
+    pub async fn reclaim(&self) -> Result<(), StoreError> {
+        self.log.reclaim().await
+    }
+
+    #[must_use]
+    pub fn remembered_bytes(&self) -> usize {
+        self.remembered.read(|remembered| {
+            remembered
+                .values()
+                .map(|snapshot| snapshot.state.get().len())
+                .sum()
+        })
+    }
+
     pub async fn read<R>(&self, read: impl FnOnce(&Fold) -> R + Send + 'static) -> R
     where
         R: Send + 'static,
@@ -672,26 +757,57 @@ impl OneLog {
         Ok(CellJournals::with_sink(self.sink()))
     }
 
-    async fn cells(&self, only: &str) -> Result<BTreeMap<String, Vec<CellJournal>>, StoreError> {
+    async fn cells(
+        &self,
+        only: &str,
+        cell: Option<u64>,
+    ) -> Result<BTreeMap<String, Vec<CellJournal>>, StoreError> {
         let only = only.to_owned();
         self.log
             .write_within(move |writing| {
                 Box::pin(async move {
                     let only = only.as_str();
-                    writing.load_owner(TOOLS_MARK).await?;
-                    writing.load_owner(only).await?;
+                    writing.load_owners(&[only.to_owned()]).await?;
+                    let mut whole = BTreeSet::new();
                     let mut shared = Vec::new();
-                    for (session, _, updates) in writing.fold().cells_of(Some(only)) {
-                        shared.extend(shared::result_keys(session, updates)?);
+                    let mut catalogs = BTreeSet::new();
+                    for (session, id, updates) in writing.fold().cells_of(Some(only)) {
+                        if cell.is_some_and(|cell| cell != id) {
+                            continue;
+                        }
+                        for update in updates {
+                            if let Some(digest) = shared::catalog(update, TOOLS_MARK)? {
+                                catalogs.insert(stored_key(TOOLS_MARK, &digest));
+                            }
+                        }
+                        let wanted = match cell {
+                            Some(cell) => id == cell,
+                            None => !shared::finished(updates)?,
+                        };
+                        if wanted {
+                            whole.insert(id);
+                            shared.extend(shared::result_keys(session, updates)?);
+                        }
                     }
-                    writing.load_owners(&shared).await?;
+                    let mut wanted = shared.clone();
+                    wanted.extend(catalogs);
+                    writing.load_owners(&wanted).await?;
                     let fold = writing.fold();
+                    restored(fold, only, &whole, &shared);
                     let mut sessions: BTreeMap<String, Vec<CellJournal>> = BTreeMap::new();
                     let mut catalogs: HashMap<String, Arc<[Value]>> = HashMap::new();
-                    for (session, _, updates) in fold.cells_of(Some(only)) {
+                    for (session, id, updates) in fold.cells_of(Some(only)) {
+                        if cell.is_some_and(|cell| cell != id) {
+                            continue;
+                        }
+                        let loaded = whole.contains(&id);
                         let mut decoded = Vec::with_capacity(updates.len());
                         for update in updates {
-                            let update = shared::with_results(fold, session, update)?;
+                            let update = if loaded {
+                                shared::with_results(fold, session, update)?
+                            } else {
+                                shared::without_results(update)?
+                            };
                             let mut update = serde_json::from_str::<CellJournalUpdate>(&update)
                                 .map_err(|error| {
                                     invalid(format!("cell journal update: {error}"))
@@ -722,7 +838,8 @@ impl OneLog {
                             }
                             decoded.push(update);
                         }
-                        if let Some(journal) = CellJournal::fold(decoded) {
+                        if let Some(mut journal) = CellJournal::fold(decoded) {
+                            journal.unloaded = !loaded;
                             sessions
                                 .entry(session.to_owned())
                                 .or_default()
@@ -1641,26 +1758,7 @@ let events = events.as_slice();
     }
 
     async fn recorded(&self, recording: Recording<'_>) -> Result<Vec<LoggedEvent>, String> {
-        let mut encoded = Vec::with_capacity(recording.events.len());
-        for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
-            let stored = if telemetry(event) {
-                None
-            } else {
-                Some(
-                    serde_json::value::to_raw_value(&Stored {
-                        event,
-                        compact: None,
-                    })
-                    .map_err(|error| format!("encode agent event: {error}"))?,
-                )
-            };
-            let live = serde_json::value::to_raw_value(&Envelope {
-                event,
-                annotation: recording.annotation,
-            })
-            .map_err(|error| format!("encode agent event: {error}"))?;
-            encoded.push((stored, live, request_id.clone()));
-        }
+        let encoded = encoded(&recording)?;
         self.written(
             |error| error.to_string(),
             move |writing| {
@@ -1744,7 +1842,7 @@ impl TurnLog for OneLog {
     }
 }
 
-fn tool_input(input: &ToolInput) -> Result<Box<RawValue>, StoreError> {
+pub(crate) fn tool_input(input: &ToolInput) -> Result<Box<RawValue>, StoreError> {
     match input {
         ToolInput::Function(input) => Ok(input.clone()),
         ToolInput::Freeform(input) => raw(input),
@@ -1771,9 +1869,14 @@ impl EffectGate for OneLog {
                     Box::pin(async move {
                         let this = upgraded(&this);
             match facts::intended(writing.fold(), call_id.as_str()) {
-                Some(tool) if tool != tool.as_str() => {
+                Some(intended)
+                    if intended != tool.as_str()
+                        && !thread_scope_sim::mutated(
+                            thread_scope_sim::Mutation::GateComparesIntentToItself,
+                        ) =>
+                {
                     return Err(format!(
-                        "call {} was intended for tool {tool}, not {}",
+                        "call {} was intended for tool {intended}, not {}",
                         call_id.as_str(), tool.as_str()
                     ));
                 }
@@ -2189,11 +2292,32 @@ impl CellJournalSink for OneLogJournals {
         let session = session_id.to_owned();
         Box::pin(async move {
             Ok(log
-                .cells(&session)
+                .cells(&session, None)
                 .await
                 .map_err(|error| error.to_string())?
                 .remove(&session)
                 .unwrap_or_default())
+        })
+    }
+
+    fn load_cell(
+        &self,
+        session_id: &str,
+        cell_id: u64,
+    ) -> HostFuture<'static, Result<Option<CellJournal>, String>> {
+        let log = Arc::clone(&self.0);
+        let session = session_id.to_owned();
+        Box::pin(async move {
+            Ok(log
+                .cells(&session, Some(cell_id))
+                .await
+                .map_err(|error| error.to_string())?
+                .remove(&session)
+                .and_then(|journals| {
+                    journals
+                        .into_iter()
+                        .find(|journal| journal.cell_id == cell_id)
+                }))
         })
     }
 

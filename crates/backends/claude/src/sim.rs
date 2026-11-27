@@ -9,6 +9,9 @@ pub enum Mutation {
     PersistenceOnAdmissionLane,
     PersistIgnoresRevision,
     AbandonedPersistKeepsRevision,
+    LendBlocksOwner,
+    SteerWaitsConversation,
+    SteerWaitsRound,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

@@ -32,6 +32,7 @@ use crate::{
 
 pub const EVENT_GAP: u64 = 1 << 14;
 pub const SNAPSHOT_RATIO: usize = 2;
+pub const FIRST_ROW: u64 = 1;
 const CLAIM: &str = "writer";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -474,7 +475,133 @@ impl Chains {
     }
 }
 
+const SECTIONS_PER_CALL: usize = 64;
+
+#[derive(Default)]
+struct Reads {
+    covered: Vec<Range<u64>>,
+    rows: BTreeMap<u64, String>,
+}
+
+impl Reads {
+    fn holds(&self, range: &Range<u64>) -> bool {
+        self.covered
+            .iter()
+            .any(|held| held.start <= range.start && range.end <= held.end)
+    }
+
+    async fn fetch(
+        &mut self,
+        host: &dyn LogHost,
+        scope: &str,
+        mut wanted: Vec<Range<u64>>,
+    ) -> Result<(), StoreError> {
+        if crate::sim::mutated(crate::sim::Mutation::ScansUnbatched) {
+            return Ok(());
+        }
+        wanted.retain(|range| !range.is_empty() && !self.holds(range));
+        wanted.sort_by_key(|range| range.start);
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(wanted.len());
+        for range in wanted {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        for batch in merged.chunks(SECTIONS_PER_CALL) {
+            let answered = host.scan_ranges(scope, batch).await?;
+            if answered.len() != batch.len() {
+                return Err(StoreError::Backend(format!(
+                    "turn log host answered {} of {} row ranges of {scope}",
+                    answered.len(),
+                    batch.len()
+                )));
+            }
+            for (range, rows) in batch.iter().zip(answered) {
+                for (seq, body) in rows {
+                    if !range.contains(&seq) {
+                        return Err(StoreError::Backend(format!(
+                            "turn log host answered row {seq} of {scope} for rows {}..{}",
+                            range.start, range.end
+                        )));
+                    }
+                    self.rows.insert(seq, body);
+                }
+                self.covered.push(range.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn scan(
+        &self,
+        host: &dyn LogHost,
+        scope: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<(u64, String)>, StoreError> {
+        if self.holds(&(from..to)) {
+            return Ok(self
+                .rows
+                .range(from..to)
+                .map(|(seq, body)| (*seq, body.clone()))
+                .collect());
+        }
+        host.scan(scope, from, to).await
+    }
+}
+
+fn chained(fold: &Fold, chains: &Chains, section: Section) -> Range<u64> {
+    let from = match fold.keyframe(section.row) {
+        Some(keyframe) if keyframe < section.row => match chains.0.get(&keyframe) {
+            Some((next, _)) if *next <= section.row => *next,
+            _ => keyframe,
+        },
+        _ => section.row,
+    };
+    from..section.row + section.rows
+}
+
+async fn read_sections(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &Fold,
+    chains: &mut Chains,
+    sections: &[(String, Section)],
+) -> Result<Vec<Vec<Record>>, StoreError> {
+    let mut read = Vec::with_capacity(sections.len());
+    for batch in sections.chunks(SECTIONS_PER_CALL) {
+        let wanted = batch
+            .iter()
+            .map(|(_, section)| chained(fold, chains, *section))
+            .collect();
+        let mut reads = Reads::default();
+        reads.fetch(host, scope, wanted).await?;
+        for (owner, section) in batch {
+            read.push(section_records(&reads, host, scope, owner, *section, chains).await?);
+        }
+    }
+    Ok(read)
+}
+
+async fn index_pages(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    pages: Vec<(String, Section)>,
+) -> Result<(), StoreError> {
+    let read = read_sections(host, scope, fold, chains, &pages).await?;
+    for ((first, _), records) in pages.iter().zip(read) {
+        fold.paged(first, records)?;
+        stats.index_loads += 1;
+    }
+    Ok(())
+}
+
 async fn section_records(
+    reads: &Reads,
     host: &dyn LogHost,
     scope: &str,
     owner: &str,
@@ -482,7 +609,7 @@ async fn section_records(
     chains: &mut Chains,
 ) -> Result<Vec<Record>, StoreError> {
     let end = section.row + section.rows;
-    let mut stored = host.scan(scope, section.row, end).await?;
+    let mut stored = reads.scan(host, scope, section.row, end).await?;
     let linked = stored
         .first()
         .is_some_and(|(_, body)| body.starts_with(LINKED));
@@ -519,7 +646,7 @@ async fn section_records(
                 monotonic_counter.nc.turnlog.chain_rows_skipped = from - first
             });
             if from < section.row {
-                stored = chain_rows(host.scan(scope, from, end).await?);
+                stored = chain_rows(reads.scan(host, scope, from, end).await?);
             }
         }
     }
@@ -549,7 +676,15 @@ async fn root(
     chains: &mut Chains,
 ) -> Result<(), StoreError> {
     if let Some(section) = fold.cold_root() {
-        let records = section_records(host, scope, "the index root", section, chains).await?;
+        let records = section_records(
+            &Reads::default(),
+            host,
+            scope,
+            "the index root",
+            section,
+            chains,
+        )
+        .await?;
         fold.rooted(records)?;
         stats.index_loads += 1;
     }
@@ -566,10 +701,8 @@ async fn page(
 ) -> Result<(), StoreError> {
     fold.unshelve_owner(owner);
     root(host, scope, fold, stats, chains).await?;
-    if let Some((first, section)) = fold.unpaged(owner) {
-        let records = section_records(host, scope, &first, section, chains).await?;
-        fold.paged(&first, records)?;
-        stats.index_loads += 1;
+    if let Some(page) = fold.unpaged(owner) {
+        index_pages(host, scope, fold, stats, chains, vec![page]).await?;
     }
     Ok(())
 }
@@ -579,35 +712,114 @@ enum Written<'a> {
     Extended(Extension<'a>, usize),
 }
 
-async fn landed(
+#[derive(PartialEq, Eq)]
+enum Unsettled {
+    Appended(Vec<(u64, String)>),
+    Extended {
+        cut: usize,
+        row: u64,
+        seq: u64,
+        tail: String,
+        merged: usize,
+    },
+}
+
+impl Unsettled {
+    fn of(written: &Written<'_>) -> Self {
+        match written {
+            Written::Appended(rows) => Self::Appended(rows.to_vec()),
+            Written::Extended(extension, merged) => Self::Extended {
+                cut: extension.cut,
+                row: extension.row,
+                seq: extension.seq,
+                tail: extension.tail.to_owned(),
+                merged: *merged,
+            },
+        }
+    }
+
+    fn written(&self) -> Written<'_> {
+        match self {
+            Self::Appended(rows) => Written::Appended(rows),
+            Self::Extended {
+                cut,
+                row,
+                seq,
+                tail,
+                merged,
+            } => Written::Extended(
+                Extension {
+                    cut: *cut,
+                    row: *row,
+                    seq: *seq,
+                    tail,
+                },
+                *merged,
+            ),
+        }
+    }
+
+    fn repeats(
+        &self,
+        extension: Option<Extension<'_>>,
+        merged: Option<usize>,
+        rows: &[(u64, String)],
+    ) -> bool {
+        match (self, extension.zip(merged)) {
+            (Self::Appended(earlier), None) => earlier == rows,
+            (Self::Extended { .. }, Some((extension, merged))) => {
+                *self == Self::of(&Written::Extended(extension, merged))
+            }
+            _ => false,
+        }
+    }
+}
+
+enum Found {
+    Absent,
+    Ours,
+    Other,
+}
+
+async fn read_back(
     host: &dyn LogHost,
     scope: &str,
-    written: Written<'_>,
-    error: StoreError,
-) -> Result<(), StoreError> {
-    let (from, to) = match &written {
+    written: &Written<'_>,
+) -> Result<Found, StoreError> {
+    let (from, to) = match written {
         Written::Appended(rows) => match (rows.first(), rows.last()) {
             (Some((first, _)), Some((last, _))) => (*first, last + 1),
-            _ => return Err(error),
+            _ => return Ok(Found::Absent),
         },
         Written::Extended(extension, _) => (extension.seq, extension.seq + 1),
     };
-    let Ok(found) = host.scan(scope, from, to).await else {
-        return Err(error);
-    };
+    let found = host.scan(scope, from, to).await?;
     let ours = match written {
-        Written::Appended(rows) => found == rows,
+        Written::Appended(rows) => codec::same_rows(&found, rows),
         Written::Extended(extension, merged) => match found.as_slice() {
             [(seq, body)] => {
-                *seq == extension.seq && body.len() == merged && body.ends_with(extension.tail)
+                *seq == extension.seq && body.len() == *merged && body.ends_with(extension.tail)
             }
             _ => false,
         },
     };
-    match (found.is_empty(), ours) {
-        (true, _) => Err(error),
-        (false, true) => Ok(()),
-        (false, false) => Err(StoreError::Fenced),
+    Ok(match (found.is_empty(), ours) {
+        (true, _) => Found::Absent,
+        (false, true) => Found::Ours,
+        (false, false) => Found::Other,
+    })
+}
+
+async fn landed(
+    host: &dyn LogHost,
+    scope: &str,
+    written: &Written<'_>,
+    error: StoreError,
+) -> Result<(), StoreError> {
+    match read_back(host, scope, written).await {
+        Ok(Found::Ours) => Ok(()),
+        Ok(Found::Other) => Err(StoreError::Fenced),
+        Ok(Found::Absent) | Err(_) => Err(error),
     }
 }
 
@@ -617,10 +829,10 @@ async fn warm(
     fold: &mut Fold,
     stats: &mut Stats,
     chains: &mut Chains,
-    owner: &str,
+    owners: &[String],
 ) -> Result<(), StoreError> {
-    locate(host, scope, fold, stats, chains, owner).await?;
-    load(host, scope, fold, stats, chains, owner).await
+    locate(host, scope, fold, stats, chains, owners).await?;
+    load_many(host, scope, fold, stats, chains, owners).await
 }
 
 async fn locate(
@@ -629,15 +841,50 @@ async fn locate(
     fold: &mut Fold,
     stats: &mut Stats,
     chains: &mut Chains,
-    owner: &str,
+    owners: &[String],
 ) -> Result<(), StoreError> {
-    if let Some(legacy) = legacy_name(owner) {
-        page(host, scope, fold, stats, chains, &legacy).await?;
-        if fold.is_legacy(&legacy) {
-            load(host, scope, fold, stats, chains, &legacy).await?;
+    let legacy = owners
+        .iter()
+        .filter_map(|owner| legacy_name(owner))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if !legacy.is_empty() {
+        pages(host, scope, fold, stats, chains, &legacy).await?;
+        for name in &legacy {
+            if fold.is_legacy(name) {
+                load(host, scope, fold, stats, chains, name).await?;
+            }
         }
     }
-    page(host, scope, fold, stats, chains, owner).await
+    pages(host, scope, fold, stats, chains, owners).await
+}
+
+async fn pages(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    owners: &[String],
+) -> Result<(), StoreError> {
+    for owner in owners {
+        fold.unshelve_owner(owner);
+    }
+    root(host, scope, fold, stats, chains).await?;
+    let pages = owners
+        .iter()
+        .filter_map(|owner| fold.unpaged(owner))
+        .collect::<BTreeMap<_, _>>();
+    index_pages(
+        host,
+        scope,
+        fold,
+        stats,
+        chains,
+        pages.into_iter().collect(),
+    )
+    .await
 }
 
 async fn load(
@@ -650,11 +897,8 @@ async fn load(
 ) -> Result<(), StoreError> {
     page(host, scope, fold, stats, chains, owner).await?;
     if fold.is_legacy(owner) {
-        for (first, section) in fold.key_pages(owner.trim_end_matches('\n')) {
-            let records = section_records(host, scope, &first, section, chains).await?;
-            fold.paged(&first, records)?;
-            stats.index_loads += 1;
-        }
+        let pages = fold.key_pages(owner.trim_end_matches('\n'));
+        index_pages(host, scope, fold, stats, chains, pages).await?;
     }
     let Some(sections) = fold.cold(owner).map(<[Section]>::to_vec) else {
         return Ok(());
@@ -662,18 +906,94 @@ async fn load(
     let legacy = fold.is_legacy(owner);
     let mut groups = Vec::with_capacity(sections.len());
     for section in sections {
-        let records = section_records(host, scope, owner, section, chains).await?;
+        let records =
+            section_records(&Reads::default(), host, scope, owner, section, chains).await?;
         if !legacy {
-            for (first, page) in fold.group_pages(&records) {
-                let listed = section_records(host, scope, &first, page, chains).await?;
-                fold.paged(&first, listed)?;
-                stats.index_loads += 1;
-            }
+            let pages = fold.group_pages(&records);
+            index_pages(host, scope, fold, stats, chains, pages).await?;
         }
         groups.push((section, records));
     }
     stats.section_loads += groups.len() as u64;
     fold.warm(owner, groups)
+}
+
+async fn load_many(
+    host: &dyn LogHost,
+    scope: &str,
+    fold: &mut Fold,
+    stats: &mut Stats,
+    chains: &mut Chains,
+    owners: &[String],
+) -> Result<(), StoreError> {
+    let mut plain = Vec::with_capacity(owners.len());
+    for owner in owners {
+        if fold.is_legacy(owner) {
+            load(host, scope, fold, stats, chains, owner).await?;
+        } else {
+            plain.push(owner);
+        }
+    }
+    let mut wanted = BTreeMap::new();
+    let mut uses = BTreeMap::new();
+    for owner in &plain {
+        for section in fold.cold(owner).unwrap_or_default() {
+            wanted
+                .entry(section.row)
+                .or_insert_with(|| ((*owner).clone(), *section));
+            *uses.entry(section.row).or_insert(0_usize) += 1;
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let sections = wanted.into_values().collect::<Vec<_>>();
+    let read = read_sections(host, scope, fold, chains, &sections).await?;
+    let mut decoded = sections
+        .iter()
+        .map(|(_, section)| section.row)
+        .zip(read)
+        .collect::<BTreeMap<_, _>>();
+    let mut listed = BTreeMap::new();
+    for records in decoded.values() {
+        listed.extend(fold.group_pages(records));
+    }
+    index_pages(
+        host,
+        scope,
+        fold,
+        stats,
+        chains,
+        listed.into_iter().collect(),
+    )
+    .await?;
+    for owner in plain {
+        let Some(sections) = fold.cold(owner).map(<[Section]>::to_vec) else {
+            continue;
+        };
+        let mut groups = Vec::with_capacity(sections.len());
+        for section in sections {
+            let left = uses.get_mut(&section.row).map(|left| {
+                *left -= 1;
+                *left
+            });
+            let records = match left {
+                Some(0) => decoded.remove(&section.row),
+                Some(_) => decoded.get(&section.row).cloned(),
+                None => None,
+            };
+            let records = match records {
+                Some(records) => records,
+                None => {
+                    section_records(&Reads::default(), host, scope, owner, section, chains).await?
+                }
+            };
+            groups.push((section, records));
+        }
+        stats.section_loads += groups.len() as u64;
+        fold.warm(owner, groups)?;
+    }
+    Ok(())
 }
 
 async fn warm_state(
@@ -684,16 +1004,12 @@ async fn warm_state(
     chains: &mut Chains,
     state: &str,
 ) -> Result<(), StoreError> {
-    warm(host, scope, fold, stats, chains, state).await?;
+    warm(host, scope, fold, stats, chains, &[state.to_owned()]).await?;
     fold.unshelve_state(state);
-    for (first, section) in fold.key_pages(state) {
-        let records = section_records(host, scope, &first, section, chains).await?;
-        fold.paged(&first, records)?;
-        stats.index_loads += 1;
-    }
-    for key in fold.cold_keys(state) {
-        warm(host, scope, fold, stats, chains, &key).await?;
-    }
+    let pages = fold.key_pages(state);
+    index_pages(host, scope, fold, stats, chains, pages).await?;
+    let keys = fold.cold_keys(state);
+    warm(host, scope, fold, stats, chains, &keys).await?;
     fold.touch(state);
     Ok(())
 }
@@ -818,6 +1134,12 @@ fn each_row(
         Some(logical) => take(decode_row(logical, history)?),
         None => Ok(true),
     }
+}
+
+fn job_site(site: &std::panic::Location<'_>) -> String {
+    let file = site.file();
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    format!("{name}:{}", site.line())
 }
 
 fn timed() -> bool {
@@ -1073,38 +1395,23 @@ impl Follower {
             .await?;
         let taken = self.take(stored)?;
         let mut chains = Chains::default();
-        for owner in self.fold.take_forgets() {
-            warm(
-                &*self.host,
-                &self.scope,
-                &mut self.fold,
-                &mut self.stats,
-                &mut chains,
-                &owner,
-            )
-            .await?;
-        }
+        let forgets = self.fold.take_forgets().into_iter().collect::<Vec<_>>();
+        warm(
+            &*self.host,
+            &self.scope,
+            &mut self.fold,
+            &mut self.stats,
+            &mut chains,
+            &forgets,
+        )
+        .await?;
         Ok(taken)
     }
 
     pub async fn claim(mut self) -> Result<TurnLog, StoreError> {
         self.advance().await?;
         let log = self.finish().await?;
-        log.write(|writing| {
-            Box::pin(async move {
-                let next = writing.writer.next;
-                writing.push(Record::Host {
-                    key: CLAIM.to_owned(),
-                    value: serde_json::value::to_raw_value(&next)
-                        .map_err(|error| StoreError::Backend(format!("turn log claim: {error}")))?,
-                })?;
-                let check = std::mem::replace(&mut writing.writer.check, usize::MAX);
-                let claimed = writing.commit(Point::Recovery).await;
-                writing.writer.check = check;
-                claimed.map(drop)
-            })
-        })
-        .await?;
+        log.write(|writing| Box::pin(writing.claimed())).await?;
         Ok(log)
     }
 
@@ -1164,6 +1471,9 @@ impl Follower {
                 self.snapshot = row.bytes;
                 self.snapshot_row = Some(row.seq);
                 self.state = row.plain.len();
+                nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+                    histogram.nc.turnlog.opened_snapshot_plain_bytes = u64::try_from(row.plain.len()).unwrap_or(u64::MAX)
+                });
                 self.tail = 0;
                 self.tail_plain = 0;
             } else {
@@ -1245,9 +1555,16 @@ impl Follower {
             ..
         } = self;
         let mut chains = Chains::default();
-        for owner in fold.forgetting() {
-            warm(&*host, &scope, &mut fold, &mut stats, &mut chains, &owner).await?;
-        }
+        let forgetting = fold.forgetting();
+        warm(
+            &*host,
+            &scope,
+            &mut fold,
+            &mut stats,
+            &mut chains,
+            &forgetting,
+        )
+        .await?;
         fold.reopen(EVENT_GAP);
         let floor = Some(fold.last_event());
         let (riding, riders) = mpsc::unbounded_channel();
@@ -1283,6 +1600,7 @@ impl Follower {
                 tail_rows,
                 tails: BTreeMap::new(),
                 tried: None,
+                unsettled: None,
             },
         };
         let (letters, received) = mpsc::unbounded_channel();
@@ -1338,6 +1656,7 @@ struct Writer {
     tail_rows: usize,
     tails: BTreeMap<String, u64>,
     tried: Option<(usize, usize)>,
+    unsettled: Option<Unsettled>,
 }
 
 type Job = Box<dyn for<'a> FnOnce(&'a mut Writing) -> StoreFuture<'a, ()> + Send>;
@@ -1397,7 +1716,7 @@ impl TurnLog {
             held: Vec::new(),
             history: History::default(),
             host,
-            next: 1,
+            next: FIRST_ROW,
             previous: None,
             raw,
             scope,
@@ -1517,6 +1836,7 @@ impl TurnLog {
         }
     }
 
+    #[track_caller]
     pub fn write<R, J>(&self, job: J) -> impl Future<Output = R>
     where
         R: Send + 'static,
@@ -1526,6 +1846,7 @@ impl TurnLog {
         async move { answered(self.served(replied).await) }
     }
 
+    #[track_caller]
     pub fn write_within<R, E, J>(&self, job: J) -> impl Future<Output = Result<R, E>>
     where
         R: Send + 'static,
@@ -1536,6 +1857,7 @@ impl TurnLog {
         async move { bounded.await? }
     }
 
+    #[track_caller]
     fn post<R, J>(&self, job: J) -> (oneshot::Receiver<()>, oneshot::Receiver<Replied<R>>)
     where
         R: Send + 'static,
@@ -1544,6 +1866,7 @@ impl TurnLog {
         let (started, start) = oneshot::channel();
         let (mut reply, replied) = oneshot::channel();
         let caller = nanocode_trace::Span::current();
+        let site = std::panic::Location::caller();
         let queued = timed().then(nanocode_platform::now);
         let letter: Job = Box::new(move |writing| {
             Box::pin(async move {
@@ -1554,20 +1877,25 @@ impl TurnLog {
                 let span = match taken {
                     Some((queued, taken)) => {
                         let waited = taken.saturating_duration_since(queued);
-                        nanocode_trace::event!(
-                            target: "nc_metrics",
-                            nanocode_trace::Level::INFO,
-                            {
-                                histogram.nc.turnlog.writer_queue_micros =
-                                    u64::try_from(waited.as_micros()).unwrap_or(u64::MAX)
-                            }
-                        );
-                        nanocode_trace::info_span!(
+                        let job = job_site(site);
+                        let span = nanocode_trace::info_span!(
                             target: "nanocode",
                             parent: caller.id(),
                             "turnlog.writer.job",
+                            job = job.as_str(),
                             queue.ms = waited.as_secs_f64() * 1_000.0,
-                        )
+                        );
+                        span.in_scope(|| {
+                            nanocode_trace::event!(
+                                target: "nc_metrics",
+                                nanocode_trace::Level::INFO,
+                                {
+                                    histogram.nc.turnlog.writer_queue_micros =
+                                        u64::try_from(waited.as_micros()).unwrap_or(u64::MAX)
+                                }
+                            );
+                        });
+                        span
                     }
                     None => nanocode_trace::Span::none(),
                 };
@@ -1576,21 +1904,28 @@ impl TurnLog {
                 let work = std::panic::AssertUnwindSafe(async move { job(writing).await });
                 let answer = {
                     let abandoned = Box::pin(reply.closed());
-                    match select(abandoned, Box::pin(work.catch_unwind().instrument(span))).await {
+                    match select(
+                        abandoned,
+                        Box::pin(work.catch_unwind().instrument(span.clone())),
+                    )
+                    .await
+                    {
                         Either::Left(_) => None,
                         Either::Right((answer, _)) => Some(answer),
                     }
                 };
                 if let Some((_, taken)) = taken {
                     let ran = nanocode_platform::now().saturating_duration_since(taken);
-                    nanocode_trace::event!(
-                        target: "nc_metrics",
-                        nanocode_trace::Level::INFO,
-                        {
-                            histogram.nc.turnlog.writer_job_micros =
-                                u64::try_from(ran.as_micros()).unwrap_or(u64::MAX)
-                        }
-                    );
+                    span.in_scope(|| {
+                        nanocode_trace::event!(
+                            target: "nc_metrics",
+                            nanocode_trace::Level::INFO,
+                            {
+                                histogram.nc.turnlog.writer_job_micros =
+                                    u64::try_from(ran.as_micros()).unwrap_or(u64::MAX)
+                            }
+                        );
+                    });
                 }
                 if let Some(answer) = answer {
                     drop(reply.send(answer));
@@ -1629,6 +1964,7 @@ impl TurnLog {
         answer.unwrap_or_else(|_| panic!("a turn log's writer answers every job it takes"))
     }
 
+    #[track_caller]
     fn bounded<R, J>(&self, reading: bool, job: J) -> impl Future<Output = Result<R, StoreError>>
     where
         R: Send + 'static,
@@ -1676,6 +2012,11 @@ impl TurnLog {
             .await?
     }
 
+    pub async fn load_all(&self) -> Result<u64, StoreError> {
+        self.bounded(true, |writing| Box::pin(writing.load_all()))
+            .await?
+    }
+
     pub async fn read_owners<R>(
         &self,
         owners: &[String],
@@ -1710,6 +2051,11 @@ impl TurnLog {
             })
         })
         .await?
+    }
+
+    pub async fn reclaim(&self) -> Result<(), StoreError> {
+        self.bounded(false, |writing| Box::pin(writing.claimed()))
+            .await?
     }
 
     pub async fn stats(&self) -> Stats {
@@ -1810,37 +2156,50 @@ impl Writing {
             &mut writer.chains,
         )
         .await?;
-        for (first, section) in writer.fold.cold_pages() {
-            let records = section_records(
-                &*self.host,
-                &self.scope,
-                &first,
-                section,
-                &mut writer.chains,
-            )
-            .await?;
-            writer.fold.paged(&first, records)?;
-            writer.stats.index_loads += 1;
-        }
+        let pages = writer.fold.cold_pages();
+        index_pages(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            pages,
+        )
+        .await?;
         writer.fold.unshelve_all();
         Ok(())
+    }
+
+    async fn load_all(&mut self) -> Result<u64, StoreError> {
+        self.load_index().await?;
+        let mut cold = self.writer.fold.cold_owners();
+        while !cold.is_empty() {
+            self.warm_owners(&cold).await?;
+            let left = self.writer.fold.cold_owners();
+            if left == cold {
+                return Err(StoreError::Backend(format!(
+                    "turn log owners of {} stay cold after their sections load: {}",
+                    self.scope,
+                    left.join(", ")
+                )));
+            }
+            cold = left;
+        }
+        Ok(self.writer.next)
     }
 
     async fn warm_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
-        for owner in owners {
-            warm(
-                &*self.host,
-                &self.scope,
-                &mut writer.fold,
-                &mut writer.stats,
-                &mut writer.chains,
-                owner,
-            )
-            .await?;
-        }
-        Ok(())
+        warm(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            owners,
+        )
+        .await
     }
 
     async fn history(
@@ -1908,6 +2267,8 @@ async fn blobs(
             .1
             .push(*digest);
     }
+    let (mut scanned, mut rows, mut plain) = (0_u64, 0_u64, 0_u64);
+    let looked = digests.len() as u64;
     for (segment, wanted) in sealed.into_values() {
         let end = fold
             .fact_segments()
@@ -1917,11 +2278,14 @@ async fn blobs(
         let stored = unsectioned(host.scan(scope, segment.row, end).await?);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
+        scanned += 1;
+        rows += stored.len() as u64;
         let keys = wanted
             .iter()
             .map(|digest| (digest.key().as_str().to_owned(), *digest))
             .collect::<BTreeMap<_, _>>();
         each_row(stored, &mut History::default(), |row| {
+            plain += row.plain.len() as u64;
             for record in row.records()? {
                 if let Record::Stored { key, value } = record
                     && let Some(digest) = keys.get(&key)
@@ -1938,6 +2302,13 @@ async fn blobs(
             return Err(FoldError::MissingBlob { digest: *missing }.into());
         }
     }
+    nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+        monotonic_counter.nc.turnlog.blob_lookups = 1_u64,
+        monotonic_counter.nc.turnlog.blobs_wanted = looked,
+        monotonic_counter.nc.turnlog.blob_segments_scanned = scanned,
+        monotonic_counter.nc.turnlog.blob_rows_scanned = rows,
+        histogram.nc.turnlog.blob_scan_plain_bytes = plain
+    });
     Ok(found)
 }
 
@@ -1954,6 +2325,8 @@ async fn facts_from(
         .skip(1)
         .map(|segment| segment.row)
         .chain([fold.fact_row()]);
+    let (mut scanned, mut rows, mut plain, mut taken) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut skipped = 0_u64;
     for (segment, end) in segments.iter().zip(ends) {
         if segment.last <= after {
             continue;
@@ -1961,8 +2334,15 @@ async fn facts_from(
         let stored = unsectioned(host.scan(scope, segment.row, end).await?);
         stats.pages += 1;
         stats.page_rows += stored.len() as u64;
+        scanned += 1;
+        rows += stored.len() as u64;
+        skipped += after
+            .saturating_sub(segment.first.saturating_sub(1))
+            .min(segment.last - segment.first + 1);
         let mut next = segment.first.max(after + 1);
+        let before = next;
         each_row(stored, &mut History::default(), |row| {
+            plain += row.plain.len() as u64;
             for record in row.records()? {
                 if let Record::Fact { fact, seq, state } = record
                     && seq == next
@@ -1974,6 +2354,7 @@ async fn facts_from(
             }
             Ok(true)
         })?;
+        taken += next - before;
         if next <= segment.last {
             return Err(StoreError::Backend(format!(
                 "turn log rows {}..{end} of {scope} hold sealed facts up to {} of {}..={}",
@@ -1984,6 +2365,15 @@ async fn facts_from(
             )));
         }
     }
+    nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+        monotonic_counter.nc.turnlog.facts_scans = 1_u64,
+        monotonic_counter.nc.turnlog.facts_segments_scanned = scanned,
+        monotonic_counter.nc.turnlog.facts_rows_scanned = rows,
+        monotonic_counter.nc.turnlog.facts_taken = taken,
+        monotonic_counter.nc.turnlog.facts_skipped = skipped,
+        monotonic_counter.nc.turnlog.facts_segments_total = segments.len() as u64,
+        histogram.nc.turnlog.facts_scan_plain_bytes = plain
+    });
     for (seq, state, fact) in fold.resident_facts(after) {
         take(seq, state, fact);
     }
@@ -2209,16 +2599,16 @@ impl Writing {
     pub async fn load_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
+        warm(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            owners,
+        )
+        .await?;
         for owner in owners {
-            warm(
-                &*self.host,
-                &self.scope,
-                &mut writer.fold,
-                &mut writer.stats,
-                &mut writer.chains,
-                owner,
-            )
-            .await?;
             writer.fold.read_owner(owner);
         }
         Ok(())
@@ -2227,18 +2617,15 @@ impl Writing {
     pub async fn index_owners(&mut self, owners: &[String]) -> Result<(), StoreError> {
         let writer = &mut self.writer;
         writer.live()?;
-        for owner in owners {
-            locate(
-                &*self.host,
-                &self.scope,
-                &mut writer.fold,
-                &mut writer.stats,
-                &mut writer.chains,
-                owner,
-            )
-            .await?;
-        }
-        Ok(())
+        locate(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            owners,
+        )
+        .await
     }
 
     pub async fn load_owner(&mut self, owner: &str) -> Result<(), StoreError> {
@@ -2349,6 +2736,20 @@ impl Writing {
         self.writer.floor.is_some()
     }
 
+    async fn claimed(&mut self) -> Result<(), StoreError> {
+        self.writer.live()?;
+        let next = self.writer.next;
+        self.push(Record::Host {
+            key: CLAIM.to_owned(),
+            value: serde_json::value::to_raw_value(&next)
+                .map_err(|error| StoreError::Backend(format!("turn log claim: {error}")))?,
+        })?;
+        let check = std::mem::replace(&mut self.writer.check, usize::MAX);
+        let claimed = self.commit(Point::Recovery).await;
+        self.writer.check = check;
+        claimed.map(drop)
+    }
+
     pub async fn secure(&mut self) -> Result<(), StoreError> {
         if self.writer.floor.is_some() {
             self.commit(Point::Floor).await?;
@@ -2395,18 +2796,18 @@ impl Writing {
                 Record::Stored { key, .. } if writer.fold.waits(key) => Some(key.clone()),
                 _ => None,
             })
-            .collect::<BTreeSet<_>>();
-        for key in unpaged {
-            page(
-                &*self.host,
-                &self.scope,
-                &mut writer.fold,
-                &mut writer.stats,
-                &mut writer.chains,
-                &key,
-            )
-            .await?;
-        }
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        pages(
+            &*self.host,
+            &self.scope,
+            &mut writer.fold,
+            &mut writer.stats,
+            &mut writer.chains,
+            &unpaged,
+        )
+        .await?;
         let mut spare = codec::Spare::default();
         let mut placing = placing(
             &writer.fold,
@@ -2502,29 +2903,27 @@ impl Writing {
             .max_tail
             .is_some_and(|max| writer.tail_plain + plain.len() >= max);
         if due || bound || writer.tail + body.len() >= writer.check {
-            for owner in writer.fold.forgetting() {
-                warm(
-                    &*self.host,
-                    &self.scope,
-                    &mut writer.fold,
-                    &mut writer.stats,
-                    &mut writer.chains,
-                    &owner,
-                )
-                .await?;
-            }
+            let forgetting = writer.fold.forgetting();
+            warm(
+                &*self.host,
+                &self.scope,
+                &mut writer.fold,
+                &mut writer.stats,
+                &mut writer.chains,
+                &forgetting,
+            )
+            .await?;
             writer.fold.unshelve_all();
-            for owner in writer.fold.waiting() {
-                page(
-                    &*self.host,
-                    &self.scope,
-                    &mut writer.fold,
-                    &mut writer.stats,
-                    &mut writer.chains,
-                    &owner,
-                )
-                .await?;
-            }
+            let waiting = writer.fold.waiting();
+            pages(
+                &*self.host,
+                &self.scope,
+                &mut writer.fold,
+                &mut writer.stats,
+                &mut writer.chains,
+                &waiting,
+            )
+            .await?;
             root(
                 &*self.host,
                 &self.scope,
@@ -2533,18 +2932,16 @@ impl Writing {
                 &mut writer.chains,
             )
             .await?;
-            for (first, section) in writer.fold.unlisted() {
-                let records = section_records(
-                    &*self.host,
-                    &self.scope,
-                    &first,
-                    section,
-                    &mut writer.chains,
-                )
-                .await?;
-                writer.fold.paged(&first, records)?;
-                writer.stats.index_loads += 1;
-            }
+            let unlisted = writer.fold.unlisted();
+            index_pages(
+                &*self.host,
+                &self.scope,
+                &mut writer.fold,
+                &mut writer.stats,
+                &mut writer.chains,
+                unlisted,
+            )
+            .await?;
             writer.stats.collected += writer.fold.collect(&writer.collectable) as u64;
             let level = snapshot_level(due, bound);
             let sections = sections(&mut spare, &writer.fold, seq, level, self.limit, self.ratio)?;
@@ -2721,6 +3118,22 @@ impl Writing {
             dropped,
             superseded: &superseded,
         };
+        let repeated = match self.writer.unsettled.take() {
+            Some(_) if crate::sim::mutated(crate::sim::Mutation::RetrySkipsReadBack) => false,
+            Some(earlier) => match read_back(&*self.host, &self.scope, &earlier.written()).await {
+                Ok(Found::Absent) => false,
+                Ok(Found::Ours) if earlier.repeats(extension, merged, &appended) => true,
+                Ok(Found::Ours | Found::Other) => {
+                    self.writer.fenced = true;
+                    return Err(StoreError::Fenced);
+                }
+                Err(error) => {
+                    self.writer.unsettled = Some(earlier);
+                    return Err(error);
+                }
+            },
+            None => false,
+        };
         let mut riding = Vec::new();
         while let Ok(ride) = self.writer.riders.try_recv() {
             riding.push(ride);
@@ -2753,7 +3166,7 @@ impl Writing {
             }
         };
         let (carried, extended) = {
-            let carrying = rider.and_then(|rider| {
+            let carrying = rider.filter(|_| !repeated).and_then(|rider| {
                 let write = match extension {
                     Some(extension) => Write::Extend(extension),
                     None => Write::Append {
@@ -2766,6 +3179,10 @@ impl Writing {
             let carried = carrying.is_some();
             let (rodes, extended, done) = match carrying {
                 Some(carrying) => (rodes, extension.and(merged), carrying.await),
+                None if repeated => {
+                    answer(rodes, false);
+                    (Vec::new(), extension.and(merged), Ok(()))
+                }
                 None => {
                     answer(rodes, false);
                     let extending =
@@ -2790,9 +3207,11 @@ impl Writing {
                         Some((extension, merged)) => Written::Extended(extension, merged),
                         None => Written::Appended(&appended[..]),
                     };
-                    let landed = landed(&*self.host, &self.scope, written, error).await;
-                    if matches!(landed, Err(StoreError::Fenced)) {
-                        self.writer.fenced = true;
+                    let landed = landed(&*self.host, &self.scope, &written, error).await;
+                    match &landed {
+                        Err(StoreError::Fenced) => self.writer.fenced = true,
+                        Err(_) => self.writer.unsettled = Some(Unsettled::of(&written)),
+                        Ok(()) => {}
                     }
                     landed
                 }
@@ -2882,6 +3301,10 @@ impl Writing {
                 });
                 writer.snapshot = bytes + part.rewrite;
                 writer.check = bytes + part.rewrite;
+                nanocode_trace::event!(target: "nc_metrics", nanocode_trace::Level::INFO, {
+                    histogram.nc.turnlog.snapshot_bytes = u64::try_from(bytes + part.rewrite).unwrap_or(u64::MAX),
+                    histogram.nc.turnlog.snapshot_plain_bytes = u64::try_from(writer.state).unwrap_or(u64::MAX)
+                });
                 writer.tail = 0;
                 writer.tail_plain = 0;
                 writer.tail_rows = stored.len() - 1;

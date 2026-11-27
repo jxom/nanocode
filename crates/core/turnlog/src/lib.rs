@@ -15,13 +15,13 @@ mod wake;
 mod wake_index;
 mod writer;
 
-pub use codec::extensible;
+pub use codec::{extensible, standalone, standalone_plain, standalone_row};
 pub use effect::{EffectClass, Effects};
 #[cfg(not(target_family = "wasm"))]
 pub use file::{FileLog, FileOptions};
 pub use fold::{
     CachedAt, CachedFold, Checkpoint, Event, FOLD_SNAPSHOT_KEY, Fold, OpenCall, Phase, RETIRED_KEY,
-    Recovered, Retired, Retry, Segment, Turn, cache_key, input_digest, tag,
+    Recovered, Retired, Retry, Segment, Turn, cache_key, input_digest, internal_host, tag,
 };
 pub use hold::{Answer, Answered, HeldCall, Hold, HoldError, Resumption};
 pub use host::{
@@ -29,8 +29,9 @@ pub use host::{
     SCAN_END, ScopeRows, SqlLog, StoredCheckpoint, Write, host_id,
 };
 pub use image::{FileIo, Header, Image, ImageOptions, Medium};
+pub use patch::apply as apply_patch;
 pub use record::{Outcome, Record, Status, decode, encode};
 pub use wake::{ArmedWake, Trigger, Unfit, Wake, Wakes, sim as wake_sim};
 pub use wake_index::{Statements, WakeIndex, WakeRider, WakeSummary};
 pub const CHAIN_WINDOW_BYTES: usize = codec::WINDOW;
-pub use writer::{EVENT_GAP, Follower, Point, Row, SNAPSHOT_RATIO, Stats, TurnLog, Writing, rows};
+pub use writer::{EVENT_GAP, FIRST_ROW, Follower, Point, Row, SNAPSHOT_RATIO, Stats, TurnLog, Writing, rows};
