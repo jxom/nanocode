@@ -141,7 +141,7 @@ categories = ["api-bindings", "asynchronous", "development-tools"]
 publish = true
 
 [workspace.dependencies]
-zembed = { git = "https://github.com/wevm/zembed", rev = "f9bc40165bd5e3577586ff63f18b8390bc8d7092" }
+zembed = { git = "https://github.com/wevm/zembed", rev = "6b20398b0d62395dd59f10aa8ec505f1b1697391" }
 nanocode-backend-claude-tools = { version = "0.7.0", path = "crates/backends/claude/tools" }
 nanocode-agent-types = { version = "0.7.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "0.7.0", path = "crates/core/hedge" }
@@ -233,7 +233,6 @@ nanocode-tools-macros = { version = "0.7.0", path = "crates/core/tools-macros" }
 nanocode-macro-support = { version = "0.7.0", path = "crates/core/macro-support" }
 graviola = "0.4.1"
 rustls = { version = "0.23.45", default-features = false, features = ["std"] }
-djs-embed = { path = "crates/patches/djs/crates/djs-embed" }
 psh-engine = { path = "crates/patches/psh/crates/psh-engine" }
 psh-utils = { path = "crates/patches/psh/crates/psh-utils" }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
@@ -325,19 +324,7 @@ strip = "symbols"
 panic = "unwind"
 codegen-units = 16
 
-[profile.release.package.djs-core]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.djs-embed]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.djs-libm]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.djs-prelude]
+[profile.release.package.nanocode-libm]
 opt-level = 3
 codegen-units = 16
 
@@ -688,16 +675,7 @@ opt-level = "z"
 [profile.dist.package.unicode-normalization]
 opt-level = "z"
 
-[profile.dist.package.djs-core]
-opt-level = 3
-
-[profile.dist.package.djs-embed]
-opt-level = 3
-
-[profile.dist.package.djs-libm]
-opt-level = 3
-
-[profile.dist.package.djs-prelude]
+[profile.dist.package.nanocode-libm]
 opt-level = 3
 
 [profile.dist.package.psh]
@@ -805,9 +783,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
-
-[profile.wasm.package.djs-core]
-opt-level = 3
 
 [profile.wasm.package.memchr]
 opt-level = 3

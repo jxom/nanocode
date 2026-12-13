@@ -20,22 +20,11 @@ nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-sys.workspace = true
 nanocode-tool-contracts.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-nanocode-digest.workspace = true
-
-[build-dependencies]
-djs-embed.workspace = true
-nanocode-compression.workspace = true
+zembed.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-executor.workspace = true
-zembed.workspace = true
-
-[target.'cfg(target_family = "wasm")'.dependencies]
-nanocode-compression.workspace = true
-nanocode-trace.workspace = true
-djs-embed = { path = "../../patches/djs/crates/djs-embed", default-features = false, features = ["unicode"] }
 
 [lints]
 workspace = true

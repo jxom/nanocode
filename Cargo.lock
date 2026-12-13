@@ -31,39 +31,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "djs-base"
-version = "0.0.0"
-dependencies = [
- "djs-core",
-]
-
-[[package]]
-name = "djs-core"
-version = "0.0.0"
-dependencies = [
- "djs-libm",
-]
-
-[[package]]
-name = "djs-embed"
-version = "0.1.1"
-dependencies = [
- "djs-core",
- "djs-prelude",
-]
-
-[[package]]
-name = "djs-libm"
-version = "0.0.0"
-
-[[package]]
-name = "djs-prelude"
-version = "0.0.0"
-dependencies = [
- "djs-core",
-]
-
-[[package]]
 name = "dlmalloc"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -699,17 +666,12 @@ dependencies = [
 name = "nanocode-code-mode-engine"
 version = "0.7.0"
 dependencies = [
- "djs-embed",
  "nanocode-cell-journal",
- "nanocode-compression",
- "nanocode-digest",
  "nanocode-executor",
  "nanocode-platform",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tool-contracts",
- "nanocode-trace",
- "serde",
  "serde_json",
  "zembed",
 ]
@@ -1021,6 +983,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanocode-libm"
+version = "0.0.0"
+
+[[package]]
 name = "nanocode-live"
 version = "0.7.0"
 dependencies = [
@@ -1269,7 +1235,7 @@ dependencies = [
 name = "nanocode-python-capi"
 version = "0.7.0"
 dependencies = [
- "djs-libm",
+ "nanocode-libm",
  "nanocode-numeric",
  "nanocode-platform",
  "rustpython-vm",
@@ -1388,7 +1354,6 @@ dependencies = [
 name = "nanocode-sim"
 version = "0.7.0"
 dependencies = [
- "djs-base",
  "graviola",
  "nanocode",
  "nanocode-agent",
@@ -1527,7 +1492,7 @@ dependencies = [
 name = "nanocode-sys"
 version = "0.7.0"
 dependencies = [
- "djs-libm",
+ "nanocode-libm",
 ]
 
 [[package]]
@@ -1892,10 +1857,10 @@ version = "0.0.0"
 name = "psh-utils"
 version = "0.0.0"
 dependencies = [
- "djs-libm",
  "memchr",
  "nanocode-compression",
  "nanocode-digest",
+ "nanocode-libm",
  "nanocode-sys",
  "psh-classify",
  "psh-engine",
@@ -1907,8 +1872,8 @@ dependencies = [
 name = "pymath"
 version = "0.2.0"
 dependencies = [
- "djs-libm",
  "nanocode-libc",
+ "nanocode-libm",
  "nanocode-numeric",
 ]
 
@@ -2371,7 +2336,7 @@ dependencies = [
 [[package]]
 name = "zembed"
 version = "0.0.0"
-source = "git+https://github.com/wevm/zembed?rev=f9bc40165bd5e3577586ff63f18b8390bc8d7092#f9bc40165bd5e3577586ff63f18b8390bc8d7092"
+source = "git+https://github.com/wevm/zembed?rev=6b20398b0d62395dd59f10aa8ec505f1b1697391#6b20398b0d62395dd59f10aa8ec505f1b1697391"
 dependencies = [
  "serde",
  "serde_json",

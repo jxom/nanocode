@@ -30,7 +30,6 @@ use nanocode_code_mode::{
 };
 use nanocode_code_mode_engine::{
     CellTools, EmbeddedHost, Interrupt, RuntimeEvent, embedded_snapshot_loads,
-    sim::{Mutation as EngineMutation, mutate as mutate_engine},
 };
 use nanocode_sync::mpsc;
 use nanocode_sync::watch;
@@ -65,7 +64,6 @@ pub enum CellCallsMutation {
     ObserverSaveHeld,
     NestedEndsFirst,
     NestedStartsFirst,
-    ImageNotInflated,
     FinishedKeepsCell,
     TurnKeepsCatalog,
     TurnKeepsMetadata,
@@ -77,7 +75,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -86,7 +84,6 @@ impl CellCallsMutation {
         Self::ObserverSaveHeld,
         Self::NestedEndsFirst,
         Self::NestedStartsFirst,
-        Self::ImageNotInflated,
         Self::FinishedKeepsCell,
         Self::TurnKeepsCatalog,
         Self::TurnKeepsMetadata,
@@ -113,7 +110,6 @@ impl CellCallsMutation {
             Self::ObserverSaveHeld => "observer_save_held",
             Self::NestedEndsFirst => "nested_ends_first",
             Self::NestedStartsFirst => "nested_starts_first",
-            Self::ImageNotInflated => "image_not_inflated",
             Self::FinishedKeepsCell => "finished_keeps_cell",
             Self::TurnKeepsCatalog => "turn_keeps_catalog",
             Self::TurnKeepsMetadata => "turn_keeps_metadata",
@@ -1686,11 +1682,6 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     );
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "t", "tool_name": "t" })])
         .expect("the cell tool encodes");
-    mutate_engine(if mutation == CellCallsMutation::ImageNotInflated {
-        EngineMutation::ImageNotInflated
-    } else {
-        EngineMutation::None
-    });
     let embedded = embedded_snapshot_loads()
         .map_err(|error| format!("the embedded Code Mode image does not load: {error}"));
     let admitted = crate::host::entered(seed, &Clock::new(), || admission(seed, mutation));

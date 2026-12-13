@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "djs-libm"
+name = "nanocode-libm"
 version = "0.0.0"
 
 [[package]]
@@ -49,7 +49,7 @@ dependencies = [
 name = "nanocode-sys"
 version = "0.7.0"
 dependencies = [
- "djs-libm",
+ "nanocode-libm",
 ]
 
 [[package]]
@@ -115,7 +115,7 @@ version = "0.0.0"
 name = "psh-utils"
 version = "0.0.0"
 dependencies = [
- "djs-libm",
+ "nanocode-libm",
  "memchr",
  "nanocode-compression",
  "nanocode-digest",
