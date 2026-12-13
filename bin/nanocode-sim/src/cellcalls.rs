@@ -385,13 +385,21 @@ fn spin<T>(
     spawned: &mut Vec<nanocode_platform::HostFuture>,
     clock: &Clock,
 ) -> Option<T> {
-    let mut cx = Context::from_waker(Waker::noop());
+    let ready = Arc::new(crate::executor::Woken::default());
+    let waker = Waker::from(ready.clone());
+    let mut cx = Context::from_waker(&waker);
     for _ in 0..OBSERVER_SPINS_MAX {
+        ready.0.store(false, Ordering::SeqCst);
         if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
             return Some(value);
         }
         spawned.extend(crate::host::spawned().into_iter().map(|(future, _)| future));
         spawned.retain_mut(|future| future.as_mut().poll(&mut cx).is_pending());
+        let added = crate::host::spawned();
+        if !added.is_empty() || ready.0.load(Ordering::SeqCst) {
+            spawned.extend(added.into_iter().map(|(future, _)| future));
+            continue;
+        }
         if !clock.advance_to_next() {
             std::thread::yield_now();
         }

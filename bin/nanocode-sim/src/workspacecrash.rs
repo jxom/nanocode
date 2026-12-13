@@ -60,7 +60,7 @@
 //! the held job) a redirect that appends instead of truncating.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     future::Future,
@@ -997,7 +997,6 @@ async fn bridge(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, Stri
     let failed = |error: std::io::Error| error.to_string();
     let path = field("path").as_bytes();
     match field("op") {
-        "info" => Ok(json!({ "cwd": ROOT, "env": {}, "append": true })),
         "read" => match files.stat(path, true).get().await {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(json!({ "kind": "none" })),
             Err(error) => Err(failed(error)),
@@ -1067,21 +1066,43 @@ async fn bridge(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, Stri
 /// Runs code as a Code Mode cell whose tools.w calls write through files;
 /// each call's ack field names what it acknowledges when it succeeds.
 async fn cell(files: Rc<dyn FileSystem>, code: String) -> Said {
-    cell_with(files, code, None).await
+    cell_with(files, code, false).await
 }
 
-/// The prelude that connects a cell's node:fs to the workspace through the
-/// synchronous host call BRIDGE, as a host connects it.
-const BRIDGED: &str =
-    "globalThis.__nanocodeNodeWorkspace = (request) => callSync(\"ws\", request);";
+thread_local! {
+    static WORKSPACE: RefCell<Option<Rc<dyn FileSystem>>> = const { RefCell::new(None) };
+}
 
-/// Runs code as a Code Mode cell, with prelude when given: its tools.w calls go
-/// to answer and its node:fs workspace calls (tool ws) to bridge, both over files.
-async fn cell_with(files: Rc<dyn FileSystem>, code: String, prelude: Option<&str>) -> Said {
+fn workspace_request(input: &Value) -> Option<Value> {
+    WORKSPACE.with_borrow(|current| {
+        let mut request = std::pin::pin!(bridge(current.as_ref()?, input));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..POLLS_MAX {
+            if let Poll::Ready(result) = request.as_mut().poll(&mut cx) {
+                return result.ok();
+            }
+        }
+        None
+    })
+}
+
+async fn bridged(files: Rc<dyn FileSystem>, code: String) -> Said {
+    let mut cell = std::pin::pin!(cell_with(files.clone(), code, true));
+    std::future::poll_fn(|cx| {
+        let previous = WORKSPACE.replace(Some(files.clone()));
+        let result = cell.as_mut().poll(cx);
+        WORKSPACE.set(previous);
+        result
+    })
+    .await
+}
+
+async fn cell_with(files: Rc<dyn FileSystem>, code: String, connected: bool) -> Said {
     let tools = CellTools::encode(&[json!({ "kind": "function", "name": "w", "tool_name": "w" })])
         .expect("the cell tool encodes");
     let mut said = Said::default();
     let mut host = match EmbeddedHost::spawn() {
+        Ok(host) if connected => host.with_workspace(ROOT.to_owned(), Arc::new(workspace_request)),
         Ok(host) => host,
         Err(error) => {
             said.output = format!("spawn: {error}");
@@ -1093,7 +1114,7 @@ async fn cell_with(files: Rc<dyn FileSystem>, code: String, prelude: Option<&str
         &code,
         HashMap::new(),
         Arc::new(tools),
-        prelude.map(Arc::from),
+        None,
         None,
         Interrupt::new(),
     ) {
@@ -1103,14 +1124,8 @@ async fn cell_with(files: Rc<dyn FileSystem>, code: String, prelude: Option<&str
     let mut failed = false;
     loop {
         match host.read_event().await {
-            Ok(RuntimeEvent::ToolCall {
-                id, name, input, ..
-            }) => {
-                let answered = if name == "ws" {
-                    bridge(&files, &input).await
-                } else {
-                    answer(&files, &input).await
-                };
+            Ok(RuntimeEvent::ToolCall { id, input, .. }) => {
+                let answered = answer(&files, &input).await;
                 let ok = answered.is_ok();
                 if let (true, Some(ack)) = (ok, input.get("ack").and_then(Value::as_str)) {
                     said.acked.push(ack.to_owned());
@@ -2237,7 +2252,7 @@ impl ManyFiles {
 async fn write_many(writer: Author, files: Rc<dyn FileSystem>, code: String) -> Said {
     match writer {
         Author::Python => psh(files, code).await,
-        Author::Bridge => cell_with(files, code, Some(BRIDGED)).await,
+        Author::Bridge => bridged(files, code).await,
     }
 }
 
@@ -2728,7 +2743,7 @@ fn seq(
         },
     );
     let job_fn: JobFn = Box::new(move |files: Rc<dyn FileSystem>| -> Boxed<'static, Said> {
-        Box::pin(cell_with(files, code.clone(), Some(BRIDGED)))
+        Box::pin(bridged(files, code.clone()))
     });
     let _ = write!(shape, " calls={}", ops.len());
     let Some(died) = die_during(rng, stats, digest, shape, "seq", &setup_fn, &job_fn)? else {
@@ -2755,7 +2770,7 @@ fn seq(
     if landed < ops.len() {
         let files = one(open(Dying::new(died.inner.clone(), None)), rng)??;
         let rest = node_code(&ops[landed..]);
-        let resumed = one(cell_with(Rc::new(files), rest, Some(BRIDGED)), rng)?;
+        let resumed = one(bridged(Rc::new(files), rest), rng)?;
         if !resumed.ok {
             return Err(format!(
                 "{when}: making the calls after call {landed} again failed: {}",
@@ -2831,7 +2846,7 @@ fn held(
     let job_fn: JobFn = {
         let code = code.clone();
         Box::new(move |files: Rc<dyn FileSystem>| -> Boxed<'static, Said> {
-            Box::pin(cell_with(files, code.clone(), Some(BRIDGED)))
+            Box::pin(bridged(files, code.clone()))
         })
     };
     let label = if appends { "held:append" } else { "held:read" };
@@ -2850,7 +2865,7 @@ fn held(
         ));
     }
     let files = one(open(Dying::new(died.inner.clone(), None)), rng)??;
-    let resumed = one(cell_with(Rc::new(files), code, Some(BRIDGED)), rng)?;
+    let resumed = one(bridged(Rc::new(files), code), rng)?;
     if !resumed.ok {
         return Err(format!(
             "{when}: running the job again failed: {}",
