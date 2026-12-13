@@ -1,5 +1,6 @@
+#[cfg(target_family = "wasm")]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     sync::{
         Arc, OnceLock,
@@ -10,10 +11,13 @@ use std::{
 
 use nanocode_sync::{Atom, Slot};
 
+#[cfg(target_family = "wasm")]
 use djs_embed::{ErrorKind, HostCall, Throw};
 use nanocode_platform::Instant;
+#[cfg(target_family = "wasm")]
 use nanocode_sys::base64::{Alphabet, DecodePadding, Engine};
 
+#[cfg(target_family = "wasm")]
 use crate::cell::{ExecutionState, Reply};
 
 struct Buffer {
@@ -22,7 +26,9 @@ struct Buffer {
 }
 
 static BUFFERS: OnceLock<Atom<BTreeMap<u64, Arc<Buffer>>>> = OnceLock::new();
+#[cfg(target_family = "wasm")]
 const BASE64_ERROR: &str = "Base64Error";
+#[cfg(target_family = "wasm")]
 const FORGIVING: Engine = Engine::new(Alphabet::Standard, true, DecodePadding::Indifferent, true);
 const UNCLAIMED: Duration = Duration::from_secs(600);
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -51,16 +57,19 @@ pub fn take(id: u64) -> Option<Vec<u8>> {
         .take()
 }
 
+#[cfg(target_family = "wasm")]
 use crate::setup::{
     BYTES_DECODE as DECODE, BYTES_DIGEST as DIGEST, BYTES_DISCARD as DISCARD,
     BYTES_ENCODE as ENCODE, BYTES_FROM_BASE64 as FROM_BASE64, BYTES_PUT as PUT,
     BYTES_RANDOM as RANDOM, BYTES_TAKE as TAKE, BYTES_TEXT as TEXT, BYTES_TO_BASE64 as TO_BASE64,
 };
 
+#[cfg(target_family = "wasm")]
 fn index(call: &HostCall<'_>, at: usize) -> Option<usize> {
     call.arg(at).as_number().map(|number| number as usize)
 }
 
+#[cfg(target_family = "wasm")]
 fn view<'a>(
     call: &'a HostCall<'_>,
     buffer: usize,
@@ -79,6 +88,7 @@ fn view<'a>(
     Ok(&bytes[start..end])
 }
 
+#[cfg(target_family = "wasm")]
 fn source<'a>(
     call: &'a HostCall<'_>,
     value: usize,
@@ -95,6 +105,7 @@ fn source<'a>(
     view(call, value, offset, length).map(Cow::Borrowed)
 }
 
+#[cfg(target_family = "wasm")]
 fn text(bytes: Vec<u8>, fatal: bool) -> Result<Reply<'static>, Throw> {
     match String::from_utf8(bytes) {
         Ok(text) => Ok(Reply::Text(Cow::Owned(text))),
@@ -103,6 +114,7 @@ fn text(bytes: Vec<u8>, fatal: bool) -> Result<Reply<'static>, Throw> {
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn stored(call: &HostCall<'_>, at: usize) -> Result<Vec<u8>, Throw> {
     let id = call.arg(at).as_number().unwrap_or(0.0);
     take(id as u64).ok_or_else(|| {
@@ -113,6 +125,7 @@ fn stored(call: &HostCall<'_>, at: usize) -> Result<Vec<u8>, Throw> {
     })
 }
 
+#[cfg(target_family = "wasm")]
 pub(crate) fn host_call(
     state: &mut ExecutionState,
     call: &HostCall<'_>,

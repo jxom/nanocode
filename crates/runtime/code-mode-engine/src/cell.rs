@@ -1,30 +1,43 @@
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod native;
+#[cfg(not(target_family = "wasm"))]
+pub use native::embedded_snapshot_loads;
+#[cfg(not(target_family = "wasm"))]
+use native::{CallId, Throw};
+#[cfg(target_family = "wasm")]
+use std::{borrow::Cow, sync::Weak};
 use std::{
-    borrow::Cow,
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{
-        Arc, LazyLock, OnceLock, Weak,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+#[cfg(target_family = "wasm")]
 use djs_embed::{
     Builder, CallId, HostCall, Instance, JsonSink, Limits, Snapshot, Source, StringifyError, Throw,
     ValueRef,
 };
 use nanocode_platform::Instant;
-use nanocode_sync::{Atom, Slot};
+use nanocode_sync::Atom;
+#[cfg(target_family = "wasm")]
+use nanocode_sync::Slot;
+#[cfg(target_family = "wasm")]
 use serde::{Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
 
 use nanocode_tool_contracts::ToolOutputContent;
 
-use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
+#[cfg(target_family = "wasm")]
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
+#[cfg(target_family = "wasm")]
 use crate::setup::{
     CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT, SETTLE, SETTLED,
     STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
 };
+use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
 
 pub enum RuntimeEvent {
     ToolCall {
@@ -86,26 +99,27 @@ impl RuntimeEvent {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-static PER_CELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/code-mode.snap.deflate"));
-
 #[cfg(target_arch = "wasm32")]
 static BASE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/djs-base.deflate"));
 
+#[cfg(target_family = "wasm")]
 const PRELUDE_SCRIPT: &str = "nanocode:prelude";
 
+#[cfg(target_family = "wasm")]
 #[derive(Clone)]
 pub(crate) enum Unprepared {
     Prelude(String),
     Bootstrap(String),
 }
 
+#[cfg(target_family = "wasm")]
 #[derive(Clone, Copy, PartialEq)]
 enum PreludeRuns {
     AtSetup,
     InCell,
 }
 
+#[cfg(target_family = "wasm")]
 fn build(
     tools: &CellTools,
     prelude: Option<&str>,
@@ -127,6 +141,7 @@ fn build(
     })
 }
 
+#[cfg(target_family = "wasm")]
 fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
     static SHARED: OnceLock<Snapshot> = OnceLock::new();
     if let Some(snapshot) = SHARED.get() {
@@ -143,39 +158,24 @@ fn per_cell_snapshot() -> Result<Snapshot, Unprepared> {
     Ok(SHARED.get_or_init(|| snapshot).clone())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn per_cell_image() -> Result<&'static [u8], String> {
-    static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
-    if crate::sim::mutated(crate::sim::Mutation::ImageNotInflated) {
-        return Ok(PER_CELL_IMAGE);
-    }
-    if let Some(image) = IMAGE.get() {
-        return Ok(image);
-    }
-    let image = crate::image::unpack(PER_CELL_IMAGE)?;
-    Ok(IMAGE.get_or_init(|| image.into_boxed_slice()))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn embedded(builder: Builder) -> Result<Snapshot, String> {
-    Snapshot::from_static(builder, per_cell_image()?).map_err(|error| error.to_string())
-}
-
 #[cfg(target_arch = "wasm32")]
 fn embedded(_builder: Builder) -> Result<Snapshot, String> {
     Err("embedded snapshot disabled on wasm32".to_owned())
 }
 
+#[cfg(target_family = "wasm")]
 pub fn embedded_snapshot_loads() -> Result<(), String> {
     embedded(crate::setup::per_cell()?).map(drop)
 }
 
+#[cfg(target_family = "wasm")]
 fn bootstrap_error(message: String) -> Unprepared {
     Unprepared::Bootstrap(format!(
         "failed to compile the embedded Code Mode bootstrap: {message}"
     ))
 }
 
+#[cfg(target_family = "wasm")]
 fn stored(make: impl Fn() -> Result<Builder, Unprepared>) -> Result<Snapshot, Unprepared> {
     let builder = make()?;
     let Some(store) = SNAPSHOT_STORE.read(Clone::clone) else {
@@ -202,6 +202,7 @@ fn stored(make: impl Fn() -> Result<Builder, Unprepared>) -> Result<Snapshot, Un
     Ok(snapshot.stored(load))
 }
 
+#[cfg(target_family = "wasm")]
 fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
     #[cfg(target_arch = "wasm32")]
     let built = {
@@ -222,6 +223,7 @@ fn compile(builder: Builder) -> Result<Snapshot, Unprepared> {
     })
 }
 
+#[cfg(target_family = "wasm")]
 pub(crate) struct Prepared {
     tools: Weak<CellTools>,
     definitions: Box<str>,
@@ -254,6 +256,7 @@ pub fn cell_memory() -> usize {
     CELL_MEMORY.load(Ordering::Relaxed)
 }
 
+#[cfg(target_family = "wasm")]
 impl Prepared {
     pub(crate) fn check_unbound_globals(&self) -> bool {
         !self.prelude_in_cell
@@ -293,6 +296,7 @@ impl Prepared {
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn with_prelude(
     tools: &CellTools,
     prelude: Option<&Arc<str>>,
@@ -321,6 +325,7 @@ fn with_prelude(
     build(tools, Some(prelude), PreludeRuns::InCell).map(|snapshot| (snapshot, true))
 }
 
+#[cfg(target_family = "wasm")]
 pub(crate) fn prepared(
     tools: &Arc<CellTools>,
     prelude: Option<&Arc<str>>,
@@ -401,6 +406,7 @@ pub(crate) fn prepared(
     }))
 }
 
+#[cfg(target_family = "wasm")]
 pub(crate) enum Reply<'a> {
     Nothing,
     Number(f64),
@@ -418,7 +424,9 @@ pub(crate) enum Reply<'a> {
 
 pub(crate) struct PendingTool {
     pub(crate) call: Option<CallId>,
+    #[cfg(target_family = "wasm")]
     pub(crate) host: bool,
+    #[cfg(target_family = "wasm")]
     pub(crate) name: String,
 }
 
@@ -642,6 +650,7 @@ impl ExecutionState {
         Replaying::Input(entry)
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) fn random_bytes(&mut self, live: Vec<u8>) -> Vec<u8> {
         if !self.journaling() {
             return live;
@@ -690,14 +699,17 @@ impl ExecutionState {
         }
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) fn settling(&mut self) -> Option<Option<String>> {
         self.settling.take()
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) const fn exited(&mut self) -> Option<Option<String>> {
         self.exited.take()
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) fn host_call(&mut self, call: &HostCall<'_>) -> Result<Reply<'_>, Throw> {
         match call.fn_id() {
             TOOL => {
@@ -888,7 +900,9 @@ impl ExecutionState {
             id,
             PendingTool {
                 call: None,
+                #[cfg(target_family = "wasm")]
                 host,
+                #[cfg(target_family = "wasm")]
                 name: name.clone(),
             },
         );
@@ -1013,6 +1027,7 @@ impl ExecutionState {
         }
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) fn settle_later(&mut self, id: u64, call: CallId, host: bool) {
         self.settles.insert(id, (call, host));
     }
@@ -1041,6 +1056,7 @@ impl ExecutionState {
         Ok(tool)
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) fn awaits_tools(&self) -> bool {
         !self.pending_tools.is_empty()
     }
@@ -1089,6 +1105,7 @@ impl ExecutionState {
         std::mem::take(&mut self.written)
     }
 
+    #[cfg(target_family = "wasm")]
     pub(crate) fn send_waiting(&mut self) {
         if self.journal.is_some() {
             self.send(RuntimeEvent::Waiting {
@@ -1179,6 +1196,7 @@ fn without_data_urls(text: String) -> String {
     out
 }
 
+#[cfg(target_family = "wasm")]
 pub(crate) fn text(call: &HostCall<'_>, index: usize) -> Result<String, Throw> {
     call.arg(index)
         .as_str()
@@ -1265,13 +1283,18 @@ fn split_mcp_deferred(name: &str) -> Option<(&str, &str)> {
 }
 
 pub struct CellTools {
+    #[cfg(target_family = "wasm")]
     definitions: OnceLock<String>,
+    #[cfg(not(target_family = "wasm"))]
+    all_tools: Box<RawValue>,
     tools: Arc<[Arc<Value>]>,
     by_name: HashMap<String, ToolMeta>,
     mcp_callers: HashMap<String, String>,
 }
 
+#[cfg(target_family = "wasm")]
 const DESCRIPTION_FIELD: &str = "description";
+#[cfg(target_family = "wasm")]
 const SCHEMA_FIELDS: [&str; 2] = ["input_schema", "output_schema"];
 
 impl CellTools {
@@ -1311,7 +1334,10 @@ impl CellTools {
             );
         }
         Ok(Self {
+            #[cfg(target_family = "wasm")]
             definitions: OnceLock::new(),
+            #[cfg(not(target_family = "wasm"))]
+            all_tools: serde_json::value::to_raw_value(&tools).map_err(|e| e.to_string())?,
             tools,
             by_name,
             mcp_callers,
@@ -1329,6 +1355,7 @@ impl CellTools {
         meta.output_schema(&self.tools)
     }
 
+    #[cfg(target_family = "wasm")]
     fn definitions(&self) -> Result<&str, String> {
         if let Some(defs) = self.definitions.get() {
             return Ok(defs.as_str());
@@ -1359,6 +1386,7 @@ impl CellTools {
         Ok(self.definitions.get_or_init(|| definitions).as_str())
     }
 
+    #[cfg(target_family = "wasm")]
     fn descriptions(&self) -> Result<String, String> {
         serde_json::to_string(
             &self
@@ -1370,6 +1398,7 @@ impl CellTools {
         .map_err(|error| format!("failed to encode Code Mode tool descriptions: {error}"))
     }
 
+    #[cfg(target_family = "wasm")]
     fn schemas(&self) -> Result<String, String> {
         serde_json::to_string(
             &self
@@ -1382,6 +1411,7 @@ impl CellTools {
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn normalize_delay_ms(value: f64) -> u64 {
     if !value.is_finite() || value <= 0.0 {
         0
@@ -1390,17 +1420,20 @@ fn normalize_delay_ms(value: f64) -> u64 {
     }
 }
 
+#[cfg(target_family = "wasm")]
 enum SinkFrame {
     Array(Vec<Value>),
     Object(serde_json::Map<String, Value>, Option<String>),
 }
 
+#[cfg(target_family = "wasm")]
 struct ValueSink {
     stack: Vec<SinkFrame>,
     root: Option<Value>,
     weight: usize,
 }
 
+#[cfg(target_family = "wasm")]
 impl ValueSink {
     fn new() -> Self {
         Self {
@@ -1448,6 +1481,7 @@ impl ValueSink {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl JsonSink for ValueSink {
     #[inline]
     fn null(&mut self) {
@@ -1540,6 +1574,7 @@ impl JsonSink for ValueSink {
 }
 
 /// Returns Ok(None) when the caller should fall back to JS JSON.stringify (slow path).
+#[cfg(target_family = "wasm")]
 fn decode_tool_arg(
     arg: ValueRef<'_>,
     preencoded: bool,

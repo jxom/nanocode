@@ -711,6 +711,7 @@ dependencies = [
  "nanocode-trace",
  "serde",
  "serde_json",
+ "zembed",
 ]
 
 [[package]]
@@ -2365,4 +2366,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "zembed"
+version = "0.0.0"
+source = "git+https://github.com/wevm/zembed?rev=f9bc40165bd5e3577586ff63f18b8390bc8d7092#f9bc40165bd5e3577586ff63f18b8390bc8d7092"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
