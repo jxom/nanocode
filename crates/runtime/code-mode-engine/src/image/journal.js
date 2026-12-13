@@ -1,4 +1,4 @@
-((values, emit, OriginalDate, random, performance) => {
+function journal(values, emit, OriginalDate, random, performance) {
     let next = 0
     const origin = performance.now()
     const read = (kind, live) => {
@@ -17,5 +17,5 @@
     Object.setPrototypeOf(JournaledDate, OriginalDate)
     globalThis.Date = JournaledDate
     Math.random = () => read('R', random)
-    globalThis.performance = { now: () => read('P', () => performance.now() - origin) }
-})
+    globalThis.performance.now = () => read('P', () => performance.now() - origin)
+}

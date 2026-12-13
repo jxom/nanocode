@@ -92,6 +92,7 @@ type Store = HashMap<String, Arc<RawValue>>;
 
 struct Machine {
     cell: Cell,
+    prefix_lines: usize,
     interrupt: Interrupt,
     phase: Phase,
     held: bool,
@@ -107,6 +108,24 @@ enum Phase {
 }
 
 impl Machine {
+    fn diagnostic(&self, stack: &str) -> String {
+        stack
+            .lines()
+            .map(|line| {
+                if line.starts_with("    at ")
+                    && let Some((frame, location)) = line.split_once("<cell>:")
+                    && let Some((number, column)) = location.split_once(':')
+                    && let Ok(number) = number.parse::<usize>()
+                    && number > self.prefix_lines
+                {
+                    return format!("{frame}<input>:{}:{column}", number - self.prefix_lines);
+                }
+                line.to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn resume(
         &mut self,
         state: &mut ExecutionState,
@@ -199,7 +218,7 @@ impl Machine {
                     .state()
                     .error
                     .as_ref()
-                    .map(|e| e.stack.as_ref().unwrap_or(&e.message).clone());
+                    .map(|e| self.diagnostic(e.stack.as_ref().unwrap_or(&e.message)));
                 state.send_terminal(error)?;
             }
         }
@@ -226,7 +245,9 @@ impl Machine {
                         0
                     };
                     let decoded = (!omitted).then_some(input);
-                    let host_id = state.tool(&tool, decoded, weight, false).map_err(|e| e.0)?;
+                    let host_id = state
+                        .tool(&tool, decoded, weight, tool == "__nanocode_copy")
+                        .map_err(|e| e.0)?;
                     state.bind_tool(host_id, id);
                 }
                 Event::Call(Call::Timer { id, delay_ms }) => {
@@ -251,6 +272,12 @@ impl Machine {
                 }
                 Event::Output(Output::Text(text)) => match text.split_at_checked(1) {
                     Some(("T", v)) => state.push_text(v.to_owned()),
+                    Some(("C", v)) => state.content(v).map_err(|e| e.0)?,
+                    Some(("B", v)) => {
+                        let data: Vec<u8> = serde_json::from_str(v).map_err(|e| e.to_string())?;
+                        let weight = data.len();
+                        state.expect(JournalEntry::Bytes { data }, weight);
+                    }
                     Some(("N", v)) => state.send(RuntimeEvent::Notify {
                         cell_id,
                         text: without_data_urls(v.to_owned()),
@@ -334,40 +361,44 @@ impl EmbeddedHost {
             .map(|(k, v)| serde_json::from_str(v.get()).map(|value| (k.clone(), value)))
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
-        let mut script = String::new();
-        if self.state.journaling() {
-            let values: Vec<_> = self
-                .state
-                .replay
-                .iter()
-                .flat_map(|r| &r.entries)
-                .filter_map(|entry| match entry {
-                    JournalEntry::Clock { value }
-                    | JournalEntry::Random { value }
-                    | JournalEntry::Monotonic { value } => Some(*value),
-                    _ => None,
-                })
-                .collect();
-            script.push_str(include_str!("journal.js"));
-            script.push('(');
-            script.push_str(&serde_json::to_string(&values).map_err(|e| e.to_string())?);
-            script.push_str(", text, Date, Math.random, performance);\n");
+        let seed = if cfg!(feature = "builtins") {
+            let mut key = [0u8; 32];
+            nanocode_platform::fill_random(&mut key).map_err(|e| e.to_string())?;
+            Some(nanocode_sys::base64::STANDARD.encode(key))
+        } else {
+            None
+        };
+        let mut numbers = Vec::new();
+        let mut bytes = Vec::new();
+        for entry in self.state.replay.iter().flat_map(|r| &r.entries) {
+            match entry {
+                JournalEntry::Clock { value }
+                | JournalEntry::Random { value }
+                | JournalEntry::Monotonic { value } => numbers.push(*value),
+                JournalEntry::Bytes { data } => bytes.push(data),
+                _ => (),
+            }
         }
-        script.push_str(include_str!("install.js"));
+        let replay = self.state.journaling().then_some(numbers);
+        let context = serde_json::value::to_raw_value(&(&tools.all_tools, seed, replay, bytes))
+            .map_err(|e| e.to_string())?;
+        let mut script = String::from("globalThis.__nanocodeStart();\n");
         if let Some(prelude) = prelude {
             script.push_str("Object.assign(globalThis, (function(tools){\n");
             script.push_str(&prelude);
             script.push_str("\n})(globalThis.tools) ?? {});\n");
         }
         script.push_str("await (async () => {\n");
+        let prefix_lines = script.lines().count();
         script.push_str(source);
         script.push_str("\n})();");
         self.machine = Some(Machine {
+            prefix_lines,
             cell: Runtime::new()
                 .start_reusing(
                     StartOptions {
                         source: &script,
-                        all_tools: Some(&tools.all_tools),
+                        all_tools: Some(&context),
                         stored,
                         limits: limits(),
                         storage_bytes: cell_memory()
