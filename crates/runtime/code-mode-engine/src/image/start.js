@@ -1,31 +1,74 @@
-const decodeSeed = Uint8Array.fromBase64;
 const emptyTools = Object.freeze([]);
-let context, emit, key;
-let randomIndex = 0;
-function randomBytesHost(length) {
-  const bytes = context[3];
-  const nonce = new Uint8Array(12);
-  new DataView(nonce.buffer).setBigUint64(0, BigInt(randomIndex), true);
-  const data = randomIndex < bytes.length
-    ? new Uint8Array(bytes[randomIndex])
-    : noble.chacha20(key ??= decodeSeed(context[1]), nonce, new Uint8Array(length));
-  randomIndex++;
-  if (data.length !== length) throw new Error("Random byte replay length mismatch");
-  if (context[2]) emit("B" + JSON.stringify(Array.from(data)));
-  return data.buffer;
+let recordBytes, sync, root;
+if (globalThis.__zembedBind) {
+  const { parse, stringify } = JSON;
+  globalThis.__zembedBind = callback => {
+    delete globalThis.__zembedBind;
+    sync = callback;
+  };
+  const request = (op, input) => {
+    const data = sync(stringify([op, input]));
+    if (!data) throw new Error('Host operation denied');
+    return parse(data);
+  };
+  const draw = length => request('bytes', length);
+  Object.defineProperty(globalThis, '__zembedHost', { value(op, input) {
+    if (op === 'bytes') return recordBytes ? recordBytes(input, draw) : draw(input);
+    if (root && op === 'info') return { cwd: root, connected: true, append: true };
+    if (root && op === 'fs') return request(op, input);
+    const workspace = globalThis.__nanocodeNodeWorkspace;
+    if (op === 'info') {
+      if (typeof workspace !== 'function') return {};
+      return { ...workspace({ op }), connected: true };
+    }
+    if (op === 'fs' && typeof workspace === 'function') return workspace(input) ?? {};
+    throw new Error('Host operation denied');
+  }});
+  const localFetch = globalThis.fetch;
+  const LocalRequest = globalThis.Request;
+  const startsWith = Function.call.bind(String.prototype.startsWith);
+  const checkedFetch = async (input, init) => {
+    const request = new LocalRequest(input, init);
+    if (request.signal.aborted) throw request.signal.reason;
+    if (startsWith(request.url, 'https:')) {
+      const error = new TypeError('fetch failed');
+      error.cause = new Error('Code Mode cells have no network access, so https: URLs cannot be fetched; use a tool instead');
+      throw error;
+    }
+    return localFetch(request);
+  };
+  globalThis.fetch = (input, init) => {
+    if (typeof input === 'string' && (startsWith(input, 'data:') || startsWith(input, 'blob:'))) {
+      return localFetch(input, init);
+    }
+    return checkedFetch(input, init);
+  };
 }
 
 const clock = globalThis.performance;
 globalThis.performance = { now: () => clock.now() };
+const helpers = install(globalThis);
 
 globalThis.__nanocodeStart = function () {
   delete globalThis.__nanocodeStart;
-  context = globalThis.ALL_TOOLS;
-  const tools = context[0];
+  emit = globalThis.text;
+  globalThis.text = helpers.text;
+  globalThis.image = helpers.image;
+  const [tools, numbers, bytes, workspace] = globalThis.ALL_TOOLS;
+  root = workspace;
+  definitions = tools;
   globalThis.ALL_TOOLS = tools.length === 0 ? emptyTools : Object.freeze(tools.map(tool => Object.freeze({
     name: tool.name, description: tool.description ?? null,
   })));
-  emit = globalThis.text;
-  if (context[2]) journal(context[2], emit, Date, Math.random, clock);
-  install(globalThis, emit, tools);
+  if (numbers) {
+    journal(numbers, emit, Date, Math.random, clock);
+    let next = 0;
+    recordBytes = (length, live) => {
+      const data = next < bytes.length ? bytes[next++] : live(length);
+      if (data.length !== length) throw new Error('Random byte replay length mismatch');
+      emit('B' + JSON.stringify(data));
+      return data;
+    };
+  }
+  return helpers.images;
 };

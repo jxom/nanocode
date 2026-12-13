@@ -4,36 +4,14 @@ fn main() -> io::Result<()> {
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("OUT_DIR"))?);
     let root = env::var_os("DEP_ZEMBED_ROOT").ok_or_else(|| io::Error::other("DEP_ZEMBED_ROOT"))?;
     let mut script = String::from("(() => {\n'use strict';\n");
-    let mut files = vec![
-        "utf8", "console", "values", "copy", "install", "journal", "start",
-    ];
-    if cfg!(feature = "builtins") {
-        files.extend([
-            "noble/crypto",
-            "web",
-            "bytes",
-            "buffer",
-            "host",
-            "events",
-            "process",
-            "path",
-            "fs",
-            "util",
-            "assert",
-            "child-process",
-            "crypto",
-            "module",
-            "os",
-            "querystring",
-            "string-decoder",
-            "timers",
-            "timers-promises",
-            "url",
-            "zlib",
-            "globals",
-        ]);
+    if !cfg!(feature = "builtins") {
+        for file in ["utf8", "console"] {
+            let path = PathBuf::from(&root).join(format!("src/lib/{file}.js"));
+            script.push_str(&fs::read_to_string(path)?);
+            script.push('\n');
+        }
     }
-    for file in files {
+    for file in ["values", "copy", "install", "journal", "start"] {
         script.push_str(&fs::read_to_string(format!("src/image/{file}.js"))?);
         script.push('\n');
     }
@@ -43,6 +21,9 @@ fn main() -> io::Result<()> {
     let mut zig = Command::new("zig");
     zig.current_dir(root)
         .args(["build", "rust", "-Dimage-contract=nanocode"]);
+    if cfg!(feature = "builtins") {
+        zig.arg("-Dlib=node");
+    }
     if env::var("TARGET").as_deref() == Ok("wasm32-unknown-unknown") {
         zig.args(["-Dtarget=wasm32-freestanding", "-Doptimize=ReleaseSmall"]);
     } else if env::var_os("HOST") == env::var_os("TARGET") {

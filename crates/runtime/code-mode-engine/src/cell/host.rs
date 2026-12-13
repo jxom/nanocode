@@ -305,6 +305,8 @@ pub struct EmbeddedHost {
     state: ExecutionState,
     machine: Option<Machine>,
     typecheck: bool,
+    #[cfg(feature = "builtins")]
+    workspace: Option<(String, zembed::Workspace)>,
 }
 
 impl EmbeddedHost {
@@ -314,7 +316,14 @@ impl EmbeddedHost {
             spare: None,
             machine: None,
             typecheck: typecheck_enabled(),
+            #[cfg(feature = "builtins")]
+            workspace: None,
         })
+    }
+    #[cfg(feature = "builtins")]
+    pub fn with_workspace(mut self, root: String, fs: zembed::Workspace) -> Self {
+        self.workspace = Some((root, fs));
+        self
     }
     pub async fn spawn_available() -> Result<Self, String> {
         Self::spawn()
@@ -361,13 +370,6 @@ impl EmbeddedHost {
             .map(|(k, v)| serde_json::from_str(v.get()).map(|value| (k.clone(), value)))
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
-        let seed = if cfg!(feature = "builtins") {
-            let mut key = [0u8; 32];
-            nanocode_platform::fill_random(&mut key).map_err(|e| e.to_string())?;
-            Some(nanocode_sys::base64::STANDARD.encode(key))
-        } else {
-            None
-        };
         let mut numbers = Vec::new();
         let mut bytes = Vec::new();
         for entry in self.state.replay.iter().flat_map(|r| &r.entries) {
@@ -380,9 +382,17 @@ impl EmbeddedHost {
             }
         }
         let replay = self.state.journaling().then_some(numbers);
-        let context = serde_json::value::to_raw_value(&(&tools.all_tools, seed, replay, bytes))
+        #[cfg(feature = "builtins")]
+        let root = self.workspace.as_ref().map(|(root, _)| root.as_str());
+        #[cfg(not(feature = "builtins"))]
+        let root = None::<&str>;
+        let context = serde_json::value::to_raw_value(&(&tools.all_tools, replay, bytes, root))
             .map_err(|e| e.to_string())?;
-        let mut script = String::from("globalThis.__nanocodeStart();\n");
+        let mut script = String::new();
+        if tools.image_reader {
+            script.push_str("const __images = ");
+        }
+        script.push_str("globalThis.__nanocodeStart();\n");
         if let Some(prelude) = prelude {
             script.push_str("Object.assign(globalThis, (function(tools){\n");
             script.push_str(&prelude);
@@ -392,23 +402,36 @@ impl EmbeddedHost {
         let prefix_lines = script.lines().count();
         script.push_str(source);
         script.push_str("\n})();");
+        if tools.image_reader {
+            script.push_str(" const __pending = __images(); if (__pending) await __pending;");
+        }
         self.machine = Some(Machine {
             prefix_lines,
-            cell: Runtime::new()
-                .start_reusing(
-                    StartOptions {
-                        source: &script,
-                        all_tools: Some(&context),
-                        stored,
-                        limits: limits(),
-                        storage_bytes: cell_memory()
-                            .try_into()
-                            .map_err(|e: std::num::TryFromIntError| e.to_string())?,
-                        ..Default::default()
-                    },
-                    self.spare.take(),
-                )
-                .map_err(|e| e.to_string())?,
+            cell: Runtime::with_options(zembed::RuntimeOptions {
+                limits: Some(limits()),
+                #[cfg(feature = "builtins")]
+                sandbox: zembed::Sandbox {
+                    bytes: Some(Arc::new(|buf| nanocode_platform::fill_random(buf).is_ok())),
+                    fs: self.workspace.as_ref().map(|(_, fs)| fs.clone()),
+                    read: root.into_iter().map(str::to_owned).collect(),
+                    write: root.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .start_reusing(
+                StartOptions {
+                    source: &script,
+                    all_tools: Some(&context),
+                    stored,
+                    storage_bytes: cell_memory()
+                        .try_into()
+                        .map_err(|e: std::num::TryFromIntError| e.to_string())?,
+                    ..Default::default()
+                },
+                self.spare.take(),
+            )
+            .map_err(|e| e.to_string())?,
             interrupt,
             phase: Phase::Start,
             held: false,

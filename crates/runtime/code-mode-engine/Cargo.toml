@@ -12,7 +12,7 @@ autobenches = false
 
 [features]
 default = ["builtins"]
-builtins = []
+builtins = ["zembed/node"]
 
 [dependencies]
 nanocode-cell-journal.workspace = true

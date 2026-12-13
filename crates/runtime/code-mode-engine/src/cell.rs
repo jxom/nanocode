@@ -754,6 +754,7 @@ fn split_mcp_deferred(name: &str) -> Option<(&str, &str)> {
 
 pub struct CellTools {
     all_tools: Box<RawValue>,
+    image_reader: bool,
     tools: Arc<[Arc<Value>]>,
     by_name: HashMap<String, ToolMeta>,
     mcp_callers: HashMap<String, String>,
@@ -797,6 +798,7 @@ impl CellTools {
         }
         Ok(Self {
             all_tools: serde_json::value::to_raw_value(&tools).map_err(|e| e.to_string())?,
+            image_reader: tools.iter().any(|tool| tool.get("image_reader").is_some()),
             tools,
             by_name,
             mcp_callers,
