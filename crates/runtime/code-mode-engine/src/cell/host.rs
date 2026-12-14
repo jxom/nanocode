@@ -79,11 +79,14 @@ fn limits() -> Limits {
     }
 }
 pub fn embedded_snapshot_loads() -> Result<(), String> {
-    Os::create(os::Create {
-        programs: [os::Program {
-            limits: limits(),
-            ..Default::default()
-        }],
+    Os::create_lite(os::Create {
+        programs: vec![
+            os::JavaScriptOptions {
+                limits: limits(),
+                ..Default::default()
+            }
+            .into(),
+        ],
         ..Default::default()
     })
     .map_err(|e| e.to_string())?
@@ -313,6 +316,10 @@ pub struct EmbeddedHost {
     typecheck: bool,
     #[cfg(feature = "builtins")]
     workspace: Option<(String, zembed::Workspace)>,
+    #[cfg(feature = "builtins")]
+    transfers: Arc<nanocode_sync::Slot<crate::bytes::Transfers>>,
+    #[cfg(feature = "builtins")]
+    byte_handles: Vec<u64>,
 }
 
 impl EmbeddedHost {
@@ -324,7 +331,15 @@ impl EmbeddedHost {
             typecheck: typecheck_enabled(),
             #[cfg(feature = "builtins")]
             workspace: None,
+            #[cfg(feature = "builtins")]
+            transfers: Arc::new(nanocode_sync::Slot::new(None)),
+            #[cfg(feature = "builtins")]
+            byte_handles: Vec::new(),
         })
+    }
+    #[cfg(feature = "builtins")]
+    pub fn grant_bytes(&mut self, id: u64) {
+        self.byte_handles.push(id);
     }
     #[cfg(feature = "builtins")]
     pub fn with_workspace(mut self, root: String, fs: zembed::Workspace) -> Self {
@@ -357,6 +372,11 @@ impl EmbeddedHost {
     ) -> Result<(), String> {
         self.machine = None;
         self.state.events.clear();
+        #[cfg(feature = "builtins")]
+        self.transfers
+            .put(crate::bytes::Transfers::new(std::mem::take(
+                &mut self.byte_handles,
+            )));
         let check = crate::precheck::precheck_source(source, &tools).and_then(|_| {
             if self.typecheck {
                 crate::typecheck::typecheck_source(source, &tools)
@@ -398,12 +418,13 @@ impl EmbeddedHost {
         if tools.image_reader {
             script.push_str("const __images = ");
         }
-        script.push_str("globalThis.__nanocodeStart();\n");
+        script.push_str("globalThis.__nanocodeStart(");
         if let Some(prelude) = prelude {
-            script.push_str("Object.assign(globalThis, (function(tools){\n");
+            script.push_str("function(tools, call, callSync){\n");
             script.push_str(&prelude);
-            script.push_str("\n})(globalThis.tools) ?? {});\n");
+            script.push_str("\n}");
         }
+        script.push_str(");\n");
         script.push_str("await (async () => {\n");
         let prefix_lines = script.lines().count();
         script.push_str(source);
@@ -414,18 +435,32 @@ impl EmbeddedHost {
         let (owner, spare) = self.spare.take().unzip();
         let os = match owner {
             Some(os) if root.is_none() => os,
-            _ => Os::create(os::Create {
-                programs: [os::Program {
-                    #[cfg(feature = "builtins")]
-                    sandbox: zembed::Sandbox {
-                        bytes: Some(Arc::new(|buf| nanocode_platform::fill_random(buf).is_ok())),
-                        fs: self.workspace.as_ref().map(|(_, fs)| fs.clone()),
-                        read: root.into_iter().map(str::to_owned).collect(),
-                        write: root.into_iter().map(str::to_owned).collect(),
+            _ => Os::create_lite(os::Create {
+                programs: vec![
+                    os::JavaScriptOptions {
+                        #[cfg(feature = "builtins")]
+                        sandbox: zembed::Sandbox {
+                            bytes: Some(Arc::new(|buf| {
+                                nanocode_platform::fill_random(buf).is_ok()
+                            })),
+                            exchange: Some({
+                                let transfers = self.transfers.clone();
+                                Arc::new(move |input| {
+                                    let mut state = transfers.take()?;
+                                    let reply = state.request(input);
+                                    transfers.put(state);
+                                    reply
+                                })
+                            }),
+                            fs: self.workspace.as_ref().map(|(_, fs)| fs.clone()),
+                            read: root.into_iter().map(str::to_owned).collect(),
+                            write: root.into_iter().map(str::to_owned).collect(),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                }],
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?,

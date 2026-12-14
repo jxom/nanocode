@@ -17,3 +17,13 @@ Journal replay uses recorded bytes, clock readings and random numbers in the
 original order. The Node library grants no network or host filesystem access by
 default. `with_workspace` connects Node filesystem calls to a synchronous provider
 under one virtual root. The provider must confine symlinks to that root.
+
+With `builtins`, a prelude can call `callSync('ws', request)` under the same root.
+The first access to Intl, Temporal or a locale method in each cell loads the
+locale scripts. They use the cell's heap and fuel and supply a subset of CLDR
+locales. The image also supports guest WebAssembly and single-agent Atomics.
+
+`host.grant_bytes(bytes::put(data))` grants the next cell one external buffer.
+Pass the ID to the script to read it with `__nanocodeBytes.take(id)` or
+`__nanocodeBytes.text(id)`. A second read fails. For the reverse direction,
+return the ID from `__nanocodeBytes.put(buffer)` and call `bytes::take(id)` in Rust.

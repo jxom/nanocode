@@ -12,6 +12,74 @@ if (globalThis.__zembedBind) {
     return parse(data);
   };
   const draw = length => request('bytes', length);
+  const exchange = input => request('exchange', input);
+  const chunk = ((1 << 20) - 64) / 4 * 3;
+  const index = (n, fallback = 0) => typeof n !== 'number' ? fallback : n > 0 ? Math.trunc(n) : 0;
+  const view = (buffer, offset, length) => {
+    if (!(buffer instanceof ArrayBuffer)) throw new TypeError('expected an ArrayBuffer');
+    const start = index(offset);
+    const size = index(length, buffer.byteLength - start);
+    if (start > buffer.byteLength || size > buffer.byteLength - start) {
+      throw new RangeError('byte range is outside the ArrayBuffer');
+    }
+    return new Uint8Array(buffer, start, size);
+  };
+  const source = (value, offset, length) => {
+    if (typeof value === 'string') return new TextEncoder().encode(value);
+    if (!(value instanceof ArrayBuffer)) throw new TypeError('expected a string or an ArrayBuffer');
+    return view(value, offset, length);
+  };
+  const decode = (bytes, fatal) => {
+    try {
+      return new TextDecoder('utf-8', { fatal: fatal === true, ignoreBOM: true }).decode(bytes);
+    } catch (error) {
+      if (fatal !== true || !(error instanceof TypeError)) throw error;
+      throw new TypeError('The encoded data was not valid utf-8');
+    }
+  };
+  const take = value => {
+    const id = typeof value === 'number' ? value : 0;
+    const size = exchange('take:' + index(id));
+    if (!size) throw new ReferenceError(`byte buffer ${id} is gone`);
+    const bytes = new Uint8Array(Number(size));
+    for (let i = 0; i < bytes.length; i += chunk) {
+      const part = exchange('read:' + Math.min(chunk, bytes.length - i));
+      bytes.set(Uint8Array.fromBase64(part), i);
+    }
+    return bytes;
+  };
+  globalThis.__nanocodeBytes = {
+    put(value, offset, length) {
+      const bytes = source(value, offset, length);
+      exchange('begin:');
+      let i = 0;
+      for (; i + chunk < bytes.length; i += chunk) {
+        exchange('chunk:' + bytes.subarray(i, i + chunk).toBase64());
+      }
+      return Number(exchange('put:' + bytes.subarray(i).toBase64()));
+    },
+    take: id => take(id).buffer,
+    text: (id, fatal) => decode(take(id), fatal),
+    discard(id) { exchange('discard:' + index(id)); },
+    decode: (buffer, offset, length, fatal) => decode(view(buffer, offset, length), fatal),
+    encode: value => source(value).slice().buffer,
+    toBase64: (buffer, offset, length) => view(buffer, offset, length).toBase64(),
+    fromBase64(value) {
+      if (typeof value !== 'string') throw new TypeError('argument 0 must be a string');
+      const clean = value.replace(/-/g, '+').replace(/_/g, '/').replace(/[^A-Za-z0-9+/]/g, '');
+      return Uint8Array.fromBase64(clean.length % 4 === 1 ? clean.slice(0, -1) : clean).buffer;
+    },
+    digest(name, buffer, offset, length) {
+      const bytes = view(buffer, offset, length);
+      if (typeof name !== 'string') throw new TypeError('argument 0 must be a string');
+      if (!['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'].includes(name)) {
+        throw new TypeError(`unsupported digest ${name}`);
+      }
+      const hash = require('node:crypto').createHash(name);
+      return new Uint8Array(hash.update(bytes).digest()).buffer;
+    },
+    random: length => new Uint8Array(globalThis.__zembedHost('bytes', index(length))).buffer,
+  };
   Object.defineProperty(globalThis, '__zembedHost', { value(op, input) {
     if (op === 'bytes') return recordBytes ? recordBytes(input, draw) : draw(input);
     if (root && op === 'info') return { cwd: root, connected: true, append: true };
@@ -49,7 +117,7 @@ const clock = globalThis.performance;
 globalThis.performance = { now: () => clock.now() };
 const helpers = install(globalThis);
 
-globalThis.__nanocodeStart = function () {
+globalThis.__nanocodeStart = function (prelude) {
   delete globalThis.__nanocodeStart;
   emit = globalThis.text;
   globalThis.text = helpers.text;
@@ -69,6 +137,16 @@ globalThis.__nanocodeStart = function () {
       emit('B' + JSON.stringify(data));
       return data;
     };
+  }
+  if (prelude) {
+    const host = globalThis.__zembedHost;
+    const callSync = (name, input) => {
+      if (name !== 'ws' || !root) throw new TypeError('Synchronous host tool unavailable');
+      return host(input.op === 'info' ? 'info' : 'fs', input);
+    };
+    const call = async (name, input) => name === 'ws'
+      ? callSync(name, input) : globalThis.tools[name](input);
+    Object.assign(globalThis, prelude(globalThis.tools, call, callSync) ?? {});
   }
   return helpers.images;
 };

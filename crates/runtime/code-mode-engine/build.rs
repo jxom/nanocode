@@ -19,10 +19,20 @@ fn main() -> io::Result<()> {
     let image = out.join("nanocode.js");
     fs::write(&image, script)?;
     let mut zig = Command::new("zig");
-    zig.current_dir(root)
+    zig.current_dir(&root)
         .args(["build", "rust", "-Dimage-contract=nanocode"]);
     if cfg!(feature = "builtins") {
         zig.arg("-Dlib=node");
+        for file in ["runtime", "collator"] {
+            let path = PathBuf::from(&root).join(format!("src/lib/intl/{file}.js"));
+            println!("cargo:rerun-if-changed={}", path.display());
+            let source = fs::read_to_string(path)?;
+            let path = out.join(format!("{file}.js"));
+            fs::write(&path, format!("// Deferred initializer.\n{source}"))?;
+            zig.arg(format!("-Dimage-script={}", path.display()));
+        }
+        let path = fs::canonicalize("src/image/locales.js")?;
+        zig.arg(format!("-Dimage-script={}", path.display()));
     }
     if env::var("TARGET").as_deref() == Ok("wasm32-unknown-unknown") {
         zig.args(["-Dtarget=wasm32-freestanding", "-Doptimize=ReleaseSmall"]);
