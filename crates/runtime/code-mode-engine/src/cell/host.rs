@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use zembed::{Call, Cell, Event, Limits, Output, Runtime, StartOptions, Status};
+use zembed::{Call, Cell, Event, Limits, Os, Output, SpawnOptions, Status, os};
 
 pub(super) type CallId = u32;
 
@@ -79,19 +79,25 @@ fn limits() -> Limits {
     }
 }
 pub fn embedded_snapshot_loads() -> Result<(), String> {
-    Runtime::new()
-        .start(StartOptions {
+    Os::create(os::Create {
+        programs: [os::Program {
             limits: limits(),
             ..Default::default()
-        })
-        .map(drop)
-        .map_err(|e| e.to_string())
+        }],
+        ..Default::default()
+    })
+    .map_err(|e| e.to_string())?
+    .js
+    .spawn(SpawnOptions::default())
+    .map(drop)
+    .map_err(|e| e.to_string())
 }
 
 type Store = HashMap<String, Arc<RawValue>>;
 
 struct Machine {
     cell: Cell,
+    os: Os,
     prefix_lines: usize,
     interrupt: Interrupt,
     phase: Phase,
@@ -301,7 +307,7 @@ impl Machine {
     }
 }
 pub struct EmbeddedHost {
-    spare: Option<Cell>,
+    spare: Option<(Os, Cell)>,
     state: ExecutionState,
     machine: Option<Machine>,
     typecheck: bool,
@@ -405,33 +411,44 @@ impl EmbeddedHost {
         if tools.image_reader {
             script.push_str(" const __pending = __images(); if (__pending) await __pending;");
         }
-        self.machine = Some(Machine {
-            prefix_lines,
-            cell: Runtime::with_options(zembed::RuntimeOptions {
-                limits: Some(limits()),
-                #[cfg(feature = "builtins")]
-                sandbox: zembed::Sandbox {
-                    bytes: Some(Arc::new(|buf| nanocode_platform::fill_random(buf).is_ok())),
-                    fs: self.workspace.as_ref().map(|(_, fs)| fs.clone()),
-                    read: root.into_iter().map(str::to_owned).collect(),
-                    write: root.into_iter().map(str::to_owned).collect(),
+        let (owner, spare) = self.spare.take().unzip();
+        let os = match owner {
+            Some(os) if root.is_none() => os,
+            _ => Os::create(os::Create {
+                programs: [os::Program {
+                    #[cfg(feature = "builtins")]
+                    sandbox: zembed::Sandbox {
+                        bytes: Some(Arc::new(|buf| nanocode_platform::fill_random(buf).is_ok())),
+                        fs: self.workspace.as_ref().map(|(_, fs)| fs.clone()),
+                        read: root.into_iter().map(str::to_owned).collect(),
+                        write: root.into_iter().map(str::to_owned).collect(),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
+                }],
                 ..Default::default()
             })
-            .start_reusing(
-                StartOptions {
-                    source: &script,
-                    all_tools: Some(&context),
-                    stored,
-                    storage_bytes: cell_memory()
-                        .try_into()
-                        .map_err(|e: std::num::TryFromIntError| e.to_string())?,
-                    ..Default::default()
-                },
-                self.spare.take(),
-            )
             .map_err(|e| e.to_string())?,
+        };
+        self.machine = Some(Machine {
+            prefix_lines,
+            cell: os
+                .js
+                .spawn_reusing(
+                    SpawnOptions {
+                        limits: limits(),
+                        source: &script,
+                        all_tools: Some(&context),
+                        stored,
+                        storage_bytes: cell_memory()
+                            .try_into()
+                            .map_err(|e: std::num::TryFromIntError| e.to_string())?,
+                        ..Default::default()
+                    },
+                    spare,
+                )
+                .map_err(|e| e.to_string())?,
+            os,
             interrupt,
             phase: Phase::Start,
             held: false,
@@ -472,7 +489,10 @@ impl EmbeddedHost {
                 nanocode_platform::sleep(delay).await;
             }
             if matches!(machine.phase, Phase::Finished) {
-                self.spare = self.machine.take().map(|machine| machine.cell);
+                self.spare = self
+                    .machine
+                    .take()
+                    .map(|machine| (machine.os, machine.cell));
                 self.state.clear();
             }
         }

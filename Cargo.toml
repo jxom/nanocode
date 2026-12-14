@@ -141,7 +141,7 @@ categories = ["api-bindings", "asynchronous", "development-tools"]
 publish = true
 
 [workspace.dependencies]
-zembed = { git = "https://github.com/wevm/zembed", rev = "db4d4e0e178db77e0958185eec975274787f7b3d" }
+zembed = { git = "https://github.com/wevm/zembed", rev = "04cebb3541964e086d1f03150ca4e4e81862b1f7" }
 nanocode-backend-claude-tools = { version = "0.7.0", path = "crates/backends/claude/tools" }
 nanocode-agent-types = { version = "0.7.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "0.7.0", path = "crates/core/hedge" }
