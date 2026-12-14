@@ -2336,7 +2336,7 @@ dependencies = [
 [[package]]
 name = "zembed"
 version = "0.0.0"
-source = "git+https://github.com/wevm/zembed?rev=a86845c87e9785c2152ff705ba5fed7644b8263a#a86845c87e9785c2152ff705ba5fed7644b8263a"
+source = "git+https://github.com/wevm/zembed?rev=0111191123bd198826715575676bc1e80557e9d9#0111191123bd198826715575676bc1e80557e9d9"
 dependencies = [
  "serde",
  "serde_json",

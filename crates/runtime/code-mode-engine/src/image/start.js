@@ -122,13 +122,19 @@ globalThis.__nanocodeStart = function (prelude) {
   emit = globalThis.text;
   globalThis.text = helpers.text;
   globalThis.image = helpers.image;
-  const [tools, numbers, bytes, workspace] = globalThis.ALL_TOOLS;
-  root = workspace;
+  const context = globalThis.ALL_TOOLS;
+  const tools = context[0];
+  const numbers = context[1];
+  root = context[3];
   definitions = tools;
-  globalThis.ALL_TOOLS = tools.length === 0 ? emptyTools : Object.freeze(tools.map(tool => Object.freeze({
-    name: tool.name, description: tool.description ?? null,
-  })));
+  const visible = tools.length ? [] : emptyTools;
+  for (let i = 0; i < tools.length; i++) {
+    const tool = tools[i];
+    visible[i] = Object.freeze({ name: tool.name, description: tool.description ?? null });
+  }
+  globalThis.ALL_TOOLS = tools.length ? Object.freeze(visible) : emptyTools;
   if (numbers) {
+    const bytes = context[2];
     journal(numbers, emit, Date, Math.random, clock);
     let next = 0;
     recordBytes = (length, live) => {
