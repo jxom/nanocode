@@ -90,24 +90,8 @@ pub fn embedded_snapshot_loads() -> Result<(), String> {
 
 #[cfg(target_family = "wasm")]
 fn random() -> Option<zembed::Random> {
-    let seed = {
-        let mut bytes = [0; 8];
-        if nanocode_platform::fill_random(&mut bytes).is_ok() {
-            u64::from_le_bytes(bytes)
-        } else {
-            super::wall_ms()
-        }
-    };
-    let state = Arc::new(AtomicU64::new(seed));
     Some(zembed::Random {
-        number: Arc::new(move || {
-            let mut z = state
-                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
-                .wrapping_add(0x9e37_79b9_7f4a_7c15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-        }),
+        number: None,
         bytes: Arc::new(|buf| nanocode_platform::fill_random(buf).is_ok()),
     })
 }

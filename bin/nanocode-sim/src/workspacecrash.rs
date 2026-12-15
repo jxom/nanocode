@@ -937,7 +937,6 @@ async fn answer(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, Stri
         .map_err(|error| error.to_string())
 }
 
-/// Makes path and every directory above it that is missing.
 fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = dir.to_vec();
     if !path.ends_with(b"/") {
@@ -947,7 +946,6 @@ fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
     path
 }
 
-/// Removes path and everything under it; a missing path is fine.
 /// Serves a connected cell's files from the thread's workspace, as a host's synchronous
 /// storage does. Paths arrive under the cell's root, so `/src/a` names `/w/src/a`.
 struct Storage;
