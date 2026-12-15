@@ -28,46 +28,6 @@ impl TypeMask {
     }
 
     #[inline]
-    pub(crate) const fn is_any(self) -> bool {
-        self.0 == Self::ANY
-    }
-
-    #[inline]
-    pub(crate) const fn allows_null(self) -> bool {
-        (self.0 & Self::NULL) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn allows_bool(self) -> bool {
-        (self.0 & Self::BOOL) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn allows_int(self) -> bool {
-        (self.0 & Self::INT) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn allows_num(self) -> bool {
-        (self.0 & Self::NUM) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn allows_str(self) -> bool {
-        (self.0 & Self::STR) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn allows_arr(self) -> bool {
-        (self.0 & Self::ARR) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn allows_obj(self) -> bool {
-        (self.0 & Self::OBJ) != 0
-    }
-
-    #[inline]
     pub(crate) fn matches_value(self, value: &Value) -> bool {
         if self.0 == Self::ANY {
             return true;

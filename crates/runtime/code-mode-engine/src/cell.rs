@@ -708,7 +708,6 @@ struct ToolMeta {
     is_function: bool,
     raw_index: usize,
     input_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
-    output_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
 }
 
 impl ToolMeta {
@@ -722,19 +721,6 @@ impl ToolMeta {
                 tools
                     .get(self.raw_index)
                     .and_then(|tool| tool.get("input_schema"))
-                    .and_then(crate::schema::CompiledSchema::compile)
-                    .map(Box::new)
-            })
-            .as_deref()
-    }
-
-    #[inline]
-    fn output_schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
-        self.output_schema
-            .get_or_init(|| {
-                tools
-                    .get(self.raw_index)
-                    .and_then(|tool| tool.get("output_schema"))
                     .and_then(crate::schema::CompiledSchema::compile)
                     .map(Box::new)
             })
@@ -792,7 +778,6 @@ impl CellTools {
                     is_function,
                     raw_index,
                     input_schema: OnceLock::new(),
-                    output_schema: OnceLock::new(),
                 },
             );
         }
@@ -803,16 +788,5 @@ impl CellTools {
             by_name,
             mcp_callers,
         })
-    }
-
-    pub(crate) fn schema_for(&self, name: &str) -> Option<(&crate::schema::CompiledSchema, bool)> {
-        let meta = self.by_name.get(name)?;
-        let schema = meta.schema(&self.tools)?;
-        Some((schema, meta.is_function))
-    }
-
-    pub(crate) fn output_schema_for(&self, name: &str) -> Option<&crate::schema::CompiledSchema> {
-        let meta = self.by_name.get(name)?;
-        meta.output_schema(&self.tools)
     }
 }

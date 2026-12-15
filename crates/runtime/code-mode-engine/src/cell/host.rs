@@ -26,14 +26,6 @@ pub const DEFAULT_INTERRUPT_CHECKS: u64 = 10_000;
 #[cfg(not(target_family = "wasm"))]
 const DEFAULT_INTERRUPT_CHECKS: u64 = u64::MAX;
 static CHECKS: AtomicU64 = AtomicU64::new(DEFAULT_INTERRUPT_CHECKS);
-static TYPECHECK: AtomicBool = AtomicBool::new(false);
-
-pub fn set_typecheck(enabled: bool) {
-    TYPECHECK.store(enabled, Ordering::Relaxed);
-}
-pub fn typecheck_enabled() -> bool {
-    TYPECHECK.load(Ordering::Relaxed)
-}
 pub fn set_interrupt_checks(checks: u64) {
     CHECKS.store(checks.max(1), Ordering::Relaxed);
 }
@@ -342,7 +334,6 @@ pub struct EmbeddedHost {
     spare: Option<(Sandbox, Cell)>,
     state: ExecutionState,
     machine: Option<Machine>,
-    typecheck: bool,
     #[cfg(feature = "builtins")]
     workspace: Option<(String, Arc<dyn sandbox::files::backend::Backend>)>,
     #[cfg(feature = "builtins")]
@@ -357,7 +348,6 @@ impl EmbeddedHost {
             state: ExecutionState::new(),
             spare: None,
             machine: None,
-            typecheck: typecheck_enabled(),
             #[cfg(feature = "builtins")]
             workspace: None,
             #[cfg(feature = "builtins")]
@@ -381,16 +371,6 @@ impl EmbeddedHost {
     }
     pub async fn spawn_available() -> Result<Self, String> {
         Self::spawn()
-    }
-    pub const fn with_typecheck(mut self, enabled: bool) -> Self {
-        self.typecheck = enabled;
-        self
-    }
-    pub const fn set_typecheck(&mut self, enabled: bool) {
-        self.typecheck = enabled;
-    }
-    pub const fn typecheck(&self) -> bool {
-        self.typecheck
     }
 
     fn tools(&self) -> Vec<sandbox::Tool> {
@@ -438,18 +418,8 @@ impl EmbeddedHost {
             .put(crate::bytes::Transfers::new(std::mem::take(
                 &mut self.byte_handles,
             )));
-        let check = crate::precheck::precheck_source(source, &tools).and_then(|_| {
-            if self.typecheck {
-                crate::typecheck::typecheck_source(source, &tools)
-            } else {
-                Ok(())
-            }
-        });
         self.state
             .begin(execution_id, stored, tools.clone(), journaling);
-        if let Err(message) = check {
-            return self.state.send_terminal(Some(message));
-        }
         let stored = self
             .state
             .stored
