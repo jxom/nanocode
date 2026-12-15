@@ -42,7 +42,7 @@ fn main() -> io::Result<()> {
     if wasm {
         zig.args(["-Dtarget=wasm32-freestanding", "-Doptimize=ReleaseSmall"]);
     } else if env::var_os("HOST") == env::var_os("TARGET") {
-        zig.arg("-Doptimize=ReleaseSafe");
+        zig.args(["-Dcpu=baseline", "-Doptimize=ReleaseSafe"]);
     } else {
         return Err(io::Error::other("unsupported zembed target"));
     }
