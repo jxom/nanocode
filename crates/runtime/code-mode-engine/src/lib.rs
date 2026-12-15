@@ -17,3 +17,5 @@ pub use host::Interrupt;
 pub use host::{EmbeddedHost, set_interrupt_checks, set_typecheck, typecheck_enabled};
 pub use nanocode_cell_journal::{CellJournaling, JOURNAL_LIMIT_BYTES, JournalEntry, SharedJournal};
 pub use typecheck::typecheck_source;
+#[cfg(feature = "builtins")]
+pub use zembed::sandbox::files::backend;

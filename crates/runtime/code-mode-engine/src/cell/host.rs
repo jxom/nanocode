@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use zembed::{Call, Cell, Event, Limits, Os, Output, SpawnOptions, Status, os};
+use zembed::{Call, Cell, Event, Limits, Output, Sandbox, SpawnOptions, Status, sandbox};
 
 pub(super) type CallId = u32;
 
@@ -79,9 +79,9 @@ fn limits() -> Limits {
     }
 }
 pub fn embedded_snapshot_loads() -> Result<(), String> {
-    Os::create_lite(os::Create {
-        programs: vec![
-            os::JavaScriptOptions {
+    Sandbox::create_lite(sandbox::Create {
+        tools: vec![
+            sandbox::JavaScriptOptions {
                 limits: limits(),
                 ..Default::default()
             }
@@ -91,16 +91,44 @@ pub fn embedded_snapshot_loads() -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?
     .js
-    .spawn(SpawnOptions::default())
+    .spawn("")
     .map(drop)
     .map_err(|e| e.to_string())
+}
+
+#[cfg(target_family = "wasm")]
+fn random() -> Option<zembed::Random> {
+    let seed = {
+        let mut bytes = [0; 8];
+        if nanocode_platform::fill_random(&mut bytes).is_ok() {
+            u64::from_le_bytes(bytes)
+        } else {
+            super::wall_ms()
+        }
+    };
+    let state = Arc::new(AtomicU64::new(seed));
+    Some(zembed::Random {
+        number: Arc::new(move || {
+            let mut z = state
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        }),
+        bytes: Arc::new(|buf| nanocode_platform::fill_random(buf).is_ok()),
+    })
+}
+#[cfg(not(target_family = "wasm"))]
+const fn random() -> Option<zembed::Random> {
+    None
 }
 
 type Store = HashMap<String, Arc<RawValue>>;
 
 struct Machine {
     cell: Cell,
-    os: Os,
+    sandbox: Sandbox,
     prefix_lines: usize,
     interrupt: Interrupt,
     phase: Phase,
@@ -274,6 +302,7 @@ impl Machine {
                     }
                 }
                 Event::Yield => state.send(RuntimeEvent::Yielded { cell_id }),
+                Event::Message { .. } => return Err("Unexpected zembed message".to_owned()),
                 Event::Output(Output::Image { data_url, detail }) => {
                     let content =
                         json!({"type":"input_image","image_url":data_url,"detail":detail});
@@ -310,12 +339,12 @@ impl Machine {
     }
 }
 pub struct EmbeddedHost {
-    spare: Option<(Os, Cell)>,
+    spare: Option<(Sandbox, Cell)>,
     state: ExecutionState,
     machine: Option<Machine>,
     typecheck: bool,
     #[cfg(feature = "builtins")]
-    workspace: Option<(String, zembed::Workspace)>,
+    workspace: Option<(String, Arc<dyn sandbox::files::backend::Backend>)>,
     #[cfg(feature = "builtins")]
     transfers: Arc<nanocode_sync::Slot<crate::bytes::Transfers>>,
     #[cfg(feature = "builtins")]
@@ -342,8 +371,12 @@ impl EmbeddedHost {
         self.byte_handles.push(id);
     }
     #[cfg(feature = "builtins")]
-    pub fn with_workspace(mut self, root: String, fs: zembed::Workspace) -> Self {
-        self.workspace = Some((root, fs));
+    pub fn with_workspace(
+        mut self,
+        root: String,
+        backend: Arc<dyn sandbox::files::backend::Backend>,
+    ) -> Self {
+        self.workspace = Some((root, backend));
         self
     }
     pub async fn spawn_available() -> Result<Self, String> {
@@ -358,6 +391,34 @@ impl EmbeddedHost {
     }
     pub const fn typecheck(&self) -> bool {
         self.typecheck
+    }
+
+    fn tools(&self) -> Vec<sandbox::Tool> {
+        let mut tools = vec![sandbox::JavaScriptOptions::default().into()];
+        #[cfg(feature = "builtins")]
+        {
+            let transfers = self.transfers.clone();
+            tools.push(
+                sandbox::tool("nanocode").sync_action("bytes", move |input| {
+                    let failed = || zembed::ActionError::from("Byte transfer refused");
+                    let input = input.as_str().ok_or_else(failed)?;
+                    let mut state = transfers.take().ok_or_else(failed)?;
+                    let reply = state.request(input);
+                    transfers.put(state);
+                    reply.map(Value::String).ok_or_else(failed)
+                }),
+            );
+            if let Some((root, backend)) = &self.workspace {
+                tools.push(
+                    sandbox::FsOptions {
+                        backend: Some(backend.clone()),
+                        root: Some(root.clone()),
+                    }
+                    .into(),
+                );
+            }
+        }
+        tools
     }
 
     pub fn start_cell(
@@ -433,46 +494,23 @@ impl EmbeddedHost {
             script.push_str(" const __pending = __images(); if (__pending) await __pending;");
         }
         let (owner, spare) = self.spare.take().unzip();
-        let os = match owner {
-            Some(os) if root.is_none() => os,
-            _ => Os::create_lite(os::Create {
-                programs: vec![
-                    os::JavaScriptOptions {
-                        #[cfg(feature = "builtins")]
-                        sandbox: zembed::Sandbox {
-                            bytes: Some(Arc::new(|buf| {
-                                nanocode_platform::fill_random(buf).is_ok()
-                            })),
-                            exchange: Some({
-                                let transfers = self.transfers.clone();
-                                Arc::new(move |input| {
-                                    let mut state = transfers.take()?;
-                                    let reply = state.request(input);
-                                    transfers.put(state);
-                                    reply
-                                })
-                            }),
-                            fs: self.workspace.as_ref().map(|(_, fs)| fs.clone()),
-                            read: root.into_iter().map(str::to_owned).collect(),
-                            write: root.into_iter().map(str::to_owned).collect(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                    .into(),
-                ],
+        let sandbox = match owner {
+            Some(sandbox) if root.is_none() => sandbox,
+            _ => Sandbox::create_lite(sandbox::Create {
+                tools: self.tools(),
+                random: random(),
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?,
         };
         self.machine = Some(Machine {
             prefix_lines,
-            cell: os
+            cell: sandbox
                 .js
                 .spawn_reusing(
+                    &script,
                     SpawnOptions {
                         limits: limits(),
-                        source: &script,
                         all_tools: Some(&context),
                         stored,
                         storage_bytes: cell_memory()
@@ -483,7 +521,7 @@ impl EmbeddedHost {
                     spare,
                 )
                 .map_err(|e| e.to_string())?,
-            os,
+            sandbox,
             interrupt,
             phase: Phase::Start,
             held: false,
@@ -527,7 +565,7 @@ impl EmbeddedHost {
                 self.spare = self
                     .machine
                     .take()
-                    .map(|machine| (machine.os, machine.cell));
+                    .map(|machine| (machine.sandbox, machine.cell));
                 self.state.clear();
             }
         }

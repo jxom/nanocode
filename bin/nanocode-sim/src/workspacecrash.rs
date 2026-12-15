@@ -77,7 +77,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode_code_mode_engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent};
+use nanocode_code_mode_engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent, backend};
 use nanocode_durability_core::StoreFuture;
 use nanocode_shell::{
     Commands, Config as ShellConfig, Credentials, Ended, Fetch, FileDownload, FileSystem,
@@ -85,7 +85,6 @@ use nanocode_shell::{
     SHA256_BYTES, Script, Shell, Stat, WholeFile, Write, Wrote,
 };
 use nanocode_sync::{Atom, Vector};
-use nanocode_sys::base64::STANDARD;
 use nanocode_workspace_fs::{
     Batch, Blob, Caps, Digest, Failure, Manifest, MemStore, Store, WorkspaceFs,
     sim::{self as fs_sim, Mutation as FsRule},
@@ -939,25 +938,6 @@ async fn answer(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, Stri
 }
 
 /// Makes path and every directory above it that is missing.
-async fn mkdir_all(files: &Rc<dyn FileSystem>, path: &[u8]) -> std::io::Result<()> {
-    let mut at = Vec::with_capacity(path.len());
-    for part in path
-        .split(|&byte| byte == b'/')
-        .filter(|part| !part.is_empty())
-    {
-        at.push(b'/');
-        at.extend_from_slice(part);
-        match files.stat(&at, true).get().await {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                files.mkdir(&at, 0o755).get().await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
 fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut path = dir.to_vec();
     if !path.ends_with(b"/") {
@@ -968,98 +948,109 @@ fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 /// Removes path and everything under it; a missing path is fine.
-async fn remove_all(files: &Rc<dyn FileSystem>, path: &[u8]) -> std::io::Result<()> {
-    let mut stack = vec![(path.to_vec(), false)];
-    while let Some((at, listed)) = stack.pop() {
-        let stat = match files.stat(&at, false).get().await {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if stat.kind != Kind::Dir {
-            files.remove(&at, Remove::File).get().await?;
-        } else if listed {
-            files.remove(&at, Remove::Dir).get().await?;
-        } else {
-            let names = files.list(&at).get().await?;
-            stack.push((at.clone(), true));
-            stack.extend(names.iter().map(|name| (under(&at, name), false)));
+/// Serves a connected cell's files from the thread's workspace, as a host's synchronous
+/// storage does. Paths arrive under the cell's root, so `/src/a` names `/w/src/a`.
+struct Storage;
+
+impl Storage {
+    fn on<T, F: Future<Output = std::io::Result<T>>>(
+        work: impl FnOnce(Rc<dyn FileSystem>) -> F,
+    ) -> Result<T, backend::Failure> {
+        let files = WORKSPACE
+            .with_borrow(Clone::clone)
+            .ok_or(backend::Failure::Storage)?;
+        let mut work = std::pin::pin!(work(files));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..POLLS_MAX {
+            if let Poll::Ready(result) = work.as_mut().poll(&mut cx) {
+                return result.map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => backend::Failure::NotFound,
+                    ErrorKind::AlreadyExists => backend::Failure::Exists,
+                    ErrorKind::NotADirectory => backend::Failure::NotDirectory,
+                    ErrorKind::IsADirectory => backend::Failure::IsDirectory,
+                    ErrorKind::DirectoryNotEmpty => backend::Failure::NotEmpty,
+                    ErrorKind::PermissionDenied => backend::Failure::Denied,
+                    _ => backend::Failure::Storage,
+                });
+            }
         }
+        Err(backend::Failure::Storage)
     }
-    Ok(())
+
+    fn path(path: &str) -> Vec<u8> {
+        format!("{ROOT}{}", path.trim_end_matches('/')).into_bytes()
+    }
 }
 
-/// Answers one call a cell's node:fs makes to its connected workspace (the
-/// protocol node:internal/workspace documents) over files, as a host's
-/// synchronous provider does.
-async fn bridge(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, String> {
-    let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or_default();
-    let failed = |error: std::io::Error| error.to_string();
-    let path = field("path").as_bytes();
-    match field("op") {
-        "read" => match files.stat(path, true).get().await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(json!({ "kind": "none" })),
-            Err(error) => Err(failed(error)),
-            Ok(stat) if stat.kind == Kind::Dir => Ok(json!({ "kind": "dir" })),
-            Ok(_) => {
-                let bytes = files.read(path, u64::MAX).get().await.map_err(failed)?;
-                Ok(json!({ "kind": "file", "data": STANDARD.encode(&bytes) }))
-            }
-        },
-        "list" => {
+impl backend::Backend for Storage {
+    fn read(&self, path: &str) -> Result<Vec<u8>, backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move { Ok(files.read(&path, u64::MAX).get().await?.to_vec()) })
+    }
+
+    fn write(&self, path: &str, data: &[u8]) -> Result<(), backend::Failure> {
+        let path = Self::path(path);
+        let data = data.to_vec();
+        Self::on(|files| async move { files.write(&path, &data, Write::Replace).get().await })
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<backend::Entry>, backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move {
             let mut entries = Vec::new();
-            for name in files.list(path).get().await.map_err(failed)? {
-                let stat = files
-                    .stat(&under(path, &name), true)
-                    .get()
-                    .await
-                    .map_err(failed)?;
-                let kind = if stat.kind == Kind::Dir {
-                    "dir"
-                } else {
-                    "file"
-                };
-                entries.push(json!([String::from_utf8_lossy(&name), kind]));
+            for name in files.list(&path).get().await? {
+                let stat = files.stat(&under(&path, &name), true).get().await?;
+                entries.push(backend::Entry {
+                    name: String::from_utf8_lossy(&name).into_owned(),
+                    kind: if stat.kind == Kind::Dir {
+                        backend::Kind::Directory
+                    } else {
+                        backend::Kind::File
+                    },
+                });
             }
-            Ok(json!({ "entries": entries }))
-        }
-        "write" => {
-            let data = STANDARD
-                .decode(field("data"))
-                .map_err(|error| error.to_string())?;
-            files
-                .write(path, &data, Write::Replace)
-                .get()
-                .await
-                .map_err(failed)?;
-            Ok(json!({}))
-        }
-        "append" => {
-            let data = STANDARD
-                .decode(field("data"))
-                .map_err(|error| error.to_string())?;
-            files
-                .write(path, &data, Write::Append)
-                .get()
-                .await
-                .map_err(failed)?;
-            Ok(json!({}))
-        }
-        "mkdir" => mkdir_all(files, path)
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        "remove" => remove_all(files, path)
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        "rename" => files
-            .rename(field("from").as_bytes(), field("to").as_bytes())
-            .get()
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        other => Err(format!("no workspace op {other}")),
+            Ok(entries)
+        })
+    }
+
+    fn stat(&self, path: &str) -> Result<backend::Stat, backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move {
+            let stat = files.stat(&path, true).get().await?;
+            Ok(if stat.kind == Kind::Dir {
+                backend::Stat {
+                    kind: backend::Kind::Directory,
+                    size: 0,
+                }
+            } else {
+                backend::Stat {
+                    kind: backend::Kind::File,
+                    size: stat.size,
+                }
+            })
+        })
+    }
+
+    fn mkdir(&self, path: &str) -> Result<(), backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move { files.mkdir(&path, 0o755).get().await })
+    }
+
+    fn remove(&self, path: &str) -> Result<(), backend::Failure> {
+        let path = Self::path(path);
+        Self::on(|files| async move {
+            let what = if files.stat(&path, false).get().await?.kind == Kind::Dir {
+                Remove::Dir
+            } else {
+                Remove::File
+            };
+            files.remove(&path, what).get().await
+        })
+    }
+
+    fn rename(&self, source: &str, target: &str) -> Result<(), backend::Failure> {
+        let (source, target) = (Self::path(source), Self::path(target));
+        Self::on(|files| async move { files.rename(&source, &target).get().await })
     }
 }
 
@@ -1071,19 +1062,6 @@ async fn cell(files: Rc<dyn FileSystem>, code: String) -> Said {
 
 thread_local! {
     static WORKSPACE: RefCell<Option<Rc<dyn FileSystem>>> = const { RefCell::new(None) };
-}
-
-fn workspace_request(input: &Value) -> Option<Value> {
-    WORKSPACE.with_borrow(|current| {
-        let mut request = std::pin::pin!(bridge(current.as_ref()?, input));
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..POLLS_MAX {
-            if let Poll::Ready(result) = request.as_mut().poll(&mut cx) {
-                return result.ok();
-            }
-        }
-        None
-    })
 }
 
 async fn bridged(files: Rc<dyn FileSystem>, code: String) -> Said {
@@ -1102,7 +1080,7 @@ async fn cell_with(files: Rc<dyn FileSystem>, code: String, connected: bool) -> 
         .expect("the cell tool encodes");
     let mut said = Said::default();
     let mut host = match EmbeddedHost::spawn() {
-        Ok(host) if connected => host.with_workspace(ROOT.to_owned(), Arc::new(workspace_request)),
+        Ok(host) if connected => host.with_workspace(ROOT.to_owned(), Arc::new(Storage)),
         Ok(host) => host,
         Err(error) => {
             said.output = format!("spawn: {error}");

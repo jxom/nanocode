@@ -12,7 +12,11 @@ if (globalThis.__zembedBind) {
     return parse(data);
   };
   const draw = length => request('bytes', length);
-  const exchange = input => request('exchange', input);
+  const exchange = input => {
+    const reply = request('tool', ['nanocode', 'bytes', input]);
+    if (!('value' in reply)) throw new Error('Host operation denied');
+    return reply.value;
+  };
   const chunk = ((1 << 20) - 64) / 4 * 3;
   const index = (n, fallback = 0) => typeof n !== 'number' ? fallback : n > 0 ? Math.trunc(n) : 0;
   const view = (buffer, offset, length) => {
