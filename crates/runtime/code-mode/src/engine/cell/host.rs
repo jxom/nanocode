@@ -320,6 +320,10 @@ pub struct EmbeddedHost {
     machine: Option<Machine>,
     #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
     workspace: Option<(String, Arc<dyn sandbox::files::backend::Backend>)>,
+    #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+    transfers: Arc<nanocode_sync::Slot<crate::engine::bytes::Transfers>>,
+    #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+    byte_handles: Vec<u64>,
 }
 
 impl EmbeddedHost {
@@ -330,7 +334,15 @@ impl EmbeddedHost {
             machine: None,
             #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
             workspace: None,
+            #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+            transfers: Arc::new(nanocode_sync::Slot::new(None)),
+            #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+            byte_handles: Vec::new(),
         })
+    }
+    #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+    pub fn grant_bytes(&mut self, id: u64) {
+        self.byte_handles.push(id);
     }
     #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
     pub fn with_workspace(
@@ -346,16 +358,31 @@ impl EmbeddedHost {
     }
 
     fn tools(&self) -> Vec<sandbox::Tool> {
-        let javascript = sandbox::JavaScriptOptions::default().into();
+        let mut tools = vec![sandbox::JavaScriptOptions::default().into()];
         #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
-        if let Some((root, backend)) = &self.workspace {
-            let fs = sandbox::FsOptions {
-                backend: Some(backend.clone()),
-                root: Some(root.clone()),
-            };
-            return vec![javascript, fs.into()];
+        {
+            let transfers = self.transfers.clone();
+            tools.push(
+                sandbox::tool("nanocode").sync_action("bytes", move |input| {
+                    let failed = || zembed::ActionError::from("Byte transfer refused");
+                    let input = input.as_str().ok_or_else(failed)?;
+                    let mut state = transfers.take().ok_or_else(failed)?;
+                    let reply = state.request(input);
+                    transfers.put(state);
+                    reply.map(Value::String).ok_or_else(failed)
+                }),
+            );
+            if let Some((root, backend)) = &self.workspace {
+                tools.push(
+                    sandbox::FsOptions {
+                        backend: Some(backend.clone()),
+                        root: Some(root.clone()),
+                    }
+                    .into(),
+                );
+            }
         }
-        vec![javascript]
+        tools
     }
 
     pub fn start_cell(
@@ -370,6 +397,11 @@ impl EmbeddedHost {
     ) -> Result<(), String> {
         self.machine = None;
         self.state.events.clear();
+        #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+        self.transfers
+            .put(crate::engine::bytes::Transfers::new(std::mem::take(
+                &mut self.byte_handles,
+            )));
         self.state
             .begin(execution_id, stored, tools.clone(), journaling);
         let stored = self

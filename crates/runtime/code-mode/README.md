@@ -23,3 +23,8 @@ The first access to Intl, Temporal or a locale method in each cell loads the
 locale scripts. They use the cell's heap and fuel and supply a subset of CLDR
 locales. The image also supports guest WebAssembly and single-agent Atomics.
 
+`host.grant_bytes(bytes::put(data))` grants the next cell one external buffer.
+Transfers go through a synchronous zembed tool.
+Pass the ID to the script to read it with `__nanocodeBytes.take(id)` or
+`__nanocodeBytes.text(id)`. A second read fails. For the reverse direction,
+return the ID from `__nanocodeBytes.put(buffer)` and call `bytes::take(id)` in Rust.
