@@ -13,5 +13,5 @@ pub use host::DEFAULT_INTERRUPT_CHECKS;
 pub use host::Interrupt;
 pub use host::{EmbeddedHost, set_interrupt_checks};
 pub use nanocode_cell_journal::{CellJournaling, JOURNAL_LIMIT_BYTES, JournalEntry, SharedJournal};
-#[cfg(feature = "builtins")]
+#[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
 pub use zembed::sandbox::files::backend;

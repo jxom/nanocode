@@ -647,31 +647,19 @@ version = "0.7.0"
 dependencies = [
  "nanocode-audio",
  "nanocode-cell-journal",
- "nanocode-code-mode-engine",
  "nanocode-digest",
+ "nanocode-executor",
  "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
+ "nanocode-sys",
  "nanocode-tool-contracts",
  "nanocode-tools",
  "nanocode-trace",
  "nanocode-types-core",
  "nanocode-zstd",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "nanocode-code-mode-engine"
-version = "0.7.0"
-dependencies = [
- "nanocode-cell-journal",
- "nanocode-executor",
- "nanocode-platform",
- "nanocode-sync",
- "nanocode-sys",
- "nanocode-tool-contracts",
  "serde_json",
  "zembed",
 ]
@@ -1371,7 +1359,6 @@ dependencies = [
  "nanocode-board-sync",
  "nanocode-bytes",
  "nanocode-code-mode",
- "nanocode-code-mode-engine",
  "nanocode-compression",
  "nanocode-cost-fold",
  "nanocode-credential-pool",

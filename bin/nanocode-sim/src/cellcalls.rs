@@ -28,7 +28,7 @@ use nanocode_code_mode::{
     },
     sim::{Mutation as CodeModeMutation, mutate as mutate_code_mode, nested_overlap},
 };
-use nanocode_code_mode_engine::{
+use nanocode_code_mode::engine::{
     CellTools, EmbeddedHost, Interrupt, RuntimeEvent, embedded_snapshot_loads,
 };
 use nanocode_sync::mpsc;

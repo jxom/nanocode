@@ -77,7 +77,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode_code_mode_engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent, backend};
+use nanocode_code_mode::engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent, backend};
 use nanocode_durability_core::StoreFuture;
 use nanocode_shell::{
     Commands, Config as ShellConfig, Credentials, Ended, Fetch, FileDownload, FileSystem,

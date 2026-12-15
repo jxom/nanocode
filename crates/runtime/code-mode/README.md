@@ -1,9 +1,9 @@
-# Code Mode execution engine
+# Code Mode
 
-`EmbeddedHost` runs JavaScript cells with zembed on native and WASM hosts.
-The default `builtins` feature selects zembed's Node library, which includes
-Web APIs. Nanocode adds its tool, content and journal helpers to the image.
-Without `builtins`, the image includes only console and UTF-8 helpers alongside
+`engine::EmbeddedHost` runs JavaScript cells with zembed on native and WASM hosts.
+Native builds and the `local-cells-builtins` feature select zembed's Node
+library, which includes Web APIs. Nanocode adds its tool, content and journal helpers to the image.
+Without it, the image includes only console and UTF-8 helpers alongside
 Nanocode's scripts.
 
 `start_cell` starts a fresh context with tool definitions and stored JSON values.
@@ -18,7 +18,7 @@ original order. The Node library grants no network or host filesystem access by
 default. `with_workspace` serves Node filesystem calls from a zembed storage
 backend (`backend::Backend`) shown at one virtual root.
 
-With `builtins`, a prelude can call `callSync('ws', request)` under the same root.
+With the Node library, a prelude can call `callSync('ws', request)` under the same root.
 The first access to Intl, Temporal or a locale method in each cell loads the
 locale scripts. They use the cell's heap and fuel and supply a subset of CLDR
 locales. The image also supports guest WebAssembly and single-agent Atomics.

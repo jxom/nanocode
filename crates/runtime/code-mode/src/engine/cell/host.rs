@@ -318,7 +318,7 @@ pub struct EmbeddedHost {
     spare: Option<(Sandbox, Cell)>,
     state: ExecutionState,
     machine: Option<Machine>,
-    #[cfg(feature = "builtins")]
+    #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
     workspace: Option<(String, Arc<dyn sandbox::files::backend::Backend>)>,
 }
 
@@ -328,11 +328,11 @@ impl EmbeddedHost {
             state: ExecutionState::new(),
             spare: None,
             machine: None,
-            #[cfg(feature = "builtins")]
+            #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
             workspace: None,
         })
     }
-    #[cfg(feature = "builtins")]
+    #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
     pub fn with_workspace(
         mut self,
         root: String,
@@ -346,20 +346,16 @@ impl EmbeddedHost {
     }
 
     fn tools(&self) -> Vec<sandbox::Tool> {
-        let mut tools = vec![sandbox::JavaScriptOptions::default().into()];
-        #[cfg(feature = "builtins")]
-        {
-            if let Some((root, backend)) = &self.workspace {
-                tools.push(
-                    sandbox::FsOptions {
-                        backend: Some(backend.clone()),
-                        root: Some(root.clone()),
-                    }
-                    .into(),
-                );
-            }
+        let javascript = sandbox::JavaScriptOptions::default().into();
+        #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+        if let Some((root, backend)) = &self.workspace {
+            let fs = sandbox::FsOptions {
+                backend: Some(backend.clone()),
+                root: Some(root.clone()),
+            };
+            return vec![javascript, fs.into()];
         }
-        tools
+        vec![javascript]
     }
 
     pub fn start_cell(
@@ -395,9 +391,9 @@ impl EmbeddedHost {
             }
         }
         let replay = self.state.journaling().then_some(numbers);
-        #[cfg(feature = "builtins")]
+        #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
         let root = self.workspace.as_ref().map(|(root, _)| root.as_str());
-        #[cfg(not(feature = "builtins"))]
+        #[cfg(not(any(not(target_family = "wasm"), feature = "local-cells-builtins")))]
         let root = None::<&str>;
         let context = serde_json::value::to_raw_value(&(&tools.all_tools, replay, bytes, root))
             .map_err(|e| e.to_string())?;

@@ -79,7 +79,7 @@ impl RuntimeEvent {
 }
 
 static CELL_MEMORY: LazyLock<AtomicUsize> =
-    LazyLock::new(|| AtomicUsize::new(crate::memory::machine_cell_memory()));
+    LazyLock::new(|| AtomicUsize::new(crate::engine::memory::machine_cell_memory()));
 
 pub trait SnapshotStore: Send + Sync {
     fn load(&self, setup: u64) -> Option<Vec<u8>>;
@@ -447,7 +447,7 @@ impl ExecutionState {
             .map_err(|error| Throw::type_error(format!("invalid output content: {error}")))?;
         let content = match content {
             ToolOutputContent::InputAudio { ref audio_url }
-                if crate::audio::wav_duration_seconds(audio_url)
+                if crate::engine::audio::wav_duration_seconds(audio_url)
                     .is_some_and(|duration| duration < 0.025) =>
             {
                 ToolOutputContent::InputText {
@@ -707,12 +707,12 @@ struct ToolMeta {
     tool_name: String,
     is_function: bool,
     raw_index: usize,
-    input_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
+    input_schema: OnceLock<Option<Box<crate::engine::schema::CompiledSchema>>>,
 }
 
 impl ToolMeta {
     #[inline]
-    fn schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
+    fn schema(&self, tools: &[Arc<Value>]) -> Option<&crate::engine::schema::CompiledSchema> {
         if !self.is_function {
             return None;
         }
@@ -721,7 +721,7 @@ impl ToolMeta {
                 tools
                     .get(self.raw_index)
                     .and_then(|tool| tool.get("input_schema"))
-                    .and_then(crate::schema::CompiledSchema::compile)
+                    .and_then(crate::engine::schema::CompiledSchema::compile)
                     .map(Box::new)
             })
             .as_deref()

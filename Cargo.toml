@@ -21,7 +21,6 @@ members = [
     "crates/runtime/tool-host",
     "crates/runtime/code-mode",
     "crates/runtime/workspace",
-    "crates/runtime/code-mode-engine",
     "crates/runtime/durability",
     "crates/runtime/subagents",
     "crates/core/board-fold",
@@ -228,7 +227,6 @@ psh-classify = { path = "crates/patches/psh/crates/psh-classify" }
 psh-syntax = { path = "crates/patches/psh/crates/psh-syntax" }
 nanocode-mcp-tools = { version = "0.7.0", path = "crates/integrations/mcp-tools" }
 nanocode-mpp = { version = "0.7.0", path = "crates/integrations/mpp" }
-nanocode-code-mode-engine = { version = "0.7.0", path = "crates/runtime/code-mode-engine" }
 nanocode-tools-macros = { version = "0.7.0", path = "crates/core/tools-macros" }
 nanocode-macro-support = { version = "0.7.0", path = "crates/core/macro-support" }
 graviola = "0.4.1"
@@ -325,10 +323,6 @@ panic = "unwind"
 codegen-units = 16
 
 [profile.release.package.nanocode-libm]
-opt-level = 3
-codegen-units = 16
-
-[profile.release.package.nanocode-code-mode-engine]
 opt-level = 3
 codegen-units = 16
 
