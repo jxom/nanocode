@@ -11,7 +11,6 @@ use std::{
 };
 
 use nanocode_platform::Instant;
-use nanocode_sync::Atom;
 use serde_json::{Value, value::RawValue};
 
 use nanocode_tool_contracts::ToolOutputContent;
@@ -80,18 +79,6 @@ impl RuntimeEvent {
 
 static CELL_MEMORY: LazyLock<AtomicUsize> =
     LazyLock::new(|| AtomicUsize::new(crate::engine::memory::machine_cell_memory()));
-
-pub trait SnapshotStore: Send + Sync {
-    fn load(&self, setup: u64) -> Option<Vec<u8>>;
-    fn save(&self, setup: u64, bytes: Vec<u8>);
-}
-
-static SNAPSHOT_STORE: LazyLock<Atom<Option<Arc<dyn SnapshotStore>>>> =
-    LazyLock::new(Atom::default);
-
-pub fn set_snapshot_store(store: Option<Arc<dyn SnapshotStore>>) {
-    SNAPSHOT_STORE.set(store);
-}
 
 pub fn set_cell_memory(bytes: usize) {
     CELL_MEMORY.store(bytes, Ordering::Relaxed);

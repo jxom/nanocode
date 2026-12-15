@@ -5,10 +5,7 @@ use cell::host;
 mod memory;
 mod schema;
 
-pub use cell::{
-    CellTools, RuntimeEvent, SnapshotStore, cell_memory, embedded_snapshot_loads, set_cell_memory,
-    set_snapshot_store,
-};
+pub use cell::{CellTools, RuntimeEvent, cell_memory, embedded_snapshot_loads, set_cell_memory};
 #[cfg(target_family = "wasm")]
 pub use host::DEFAULT_INTERRUPT_CHECKS;
 pub use host::Interrupt;

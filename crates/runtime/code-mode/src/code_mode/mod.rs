@@ -109,9 +109,7 @@ pub use crate::embedded::{
 pub use crate::engine::DEFAULT_INTERRUPT_CHECKS;
 pub use crate::engine::bytes;
 use crate::engine::{CellTools, EmbeddedHost as ExecutionWorker, Interrupt, RuntimeEvent};
-pub use crate::engine::{
-    SnapshotStore, cell_memory, set_cell_memory, set_interrupt_checks, set_snapshot_store,
-};
+pub use crate::engine::{cell_memory, set_cell_memory, set_interrupt_checks};
 pub use crate::{CodeModeToolObservation, CodeModeToolset};
 pub use local::LocalCells;
 pub use nanocode_cell_journal::JournalEntry;
