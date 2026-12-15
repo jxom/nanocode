@@ -110,7 +110,6 @@ pub use local::LocalCells;
 #[cfg(target_family = "wasm")]
 pub use nanocode_code_mode_engine::DEFAULT_INTERRUPT_CHECKS;
 pub use nanocode_cell_journal::JournalEntry;
-pub use nanocode_code_mode_engine::bytes;
 use nanocode_code_mode_engine::{
     CellTools, EmbeddedHost as ExecutionWorker, Interrupt, RuntimeEvent,
 };

@@ -320,10 +320,6 @@ pub struct EmbeddedHost {
     machine: Option<Machine>,
     #[cfg(feature = "builtins")]
     workspace: Option<(String, Arc<dyn sandbox::files::backend::Backend>)>,
-    #[cfg(feature = "builtins")]
-    transfers: Arc<nanocode_sync::Slot<crate::bytes::Transfers>>,
-    #[cfg(feature = "builtins")]
-    byte_handles: Vec<u64>,
 }
 
 impl EmbeddedHost {
@@ -334,15 +330,7 @@ impl EmbeddedHost {
             machine: None,
             #[cfg(feature = "builtins")]
             workspace: None,
-            #[cfg(feature = "builtins")]
-            transfers: Arc::new(nanocode_sync::Slot::new(None)),
-            #[cfg(feature = "builtins")]
-            byte_handles: Vec::new(),
         })
-    }
-    #[cfg(feature = "builtins")]
-    pub fn grant_bytes(&mut self, id: u64) {
-        self.byte_handles.push(id);
     }
     #[cfg(feature = "builtins")]
     pub fn with_workspace(
@@ -361,17 +349,6 @@ impl EmbeddedHost {
         let mut tools = vec![sandbox::JavaScriptOptions::default().into()];
         #[cfg(feature = "builtins")]
         {
-            let transfers = self.transfers.clone();
-            tools.push(
-                sandbox::tool("nanocode").sync_action("bytes", move |input| {
-                    let failed = || zembed::ActionError::from("Byte transfer refused");
-                    let input = input.as_str().ok_or_else(failed)?;
-                    let mut state = transfers.take().ok_or_else(failed)?;
-                    let reply = state.request(input);
-                    transfers.put(state);
-                    reply.map(Value::String).ok_or_else(failed)
-                }),
-            );
             if let Some((root, backend)) = &self.workspace {
                 tools.push(
                     sandbox::FsOptions {
@@ -397,11 +374,6 @@ impl EmbeddedHost {
     ) -> Result<(), String> {
         self.machine = None;
         self.state.events.clear();
-        #[cfg(feature = "builtins")]
-        self.transfers
-            .put(crate::bytes::Transfers::new(std::mem::take(
-                &mut self.byte_handles,
-            )));
         self.state
             .begin(execution_id, stored, tools.clone(), journaling);
         let stored = self

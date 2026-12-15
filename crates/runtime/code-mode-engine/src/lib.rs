@@ -1,5 +1,4 @@
 mod audio;
-pub mod bytes;
 mod cell;
 use cell::host;
 mod memory;
