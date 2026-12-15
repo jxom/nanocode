@@ -358,16 +358,19 @@ impl EmbeddedHost {
     }
 
     fn tools(&self) -> Vec<sandbox::Tool> {
+        #[cfg_attr(
+            all(target_family = "wasm", not(feature = "local-cells-builtins")),
+            expect(unused_mut, reason = "only builtin cells add the byte and file tools")
+        )]
         let mut tools = vec![sandbox::JavaScriptOptions::default().into()];
         #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
         {
             let transfers = self.transfers.clone();
             tools.push(
-                sandbox::tool("nanocode").sync_action("bytes", move |input| {
+                sandbox::tool("nanocode").sync_action("bytes", move |input: String| {
                     let failed = || zembed::ActionError::from("Byte transfer refused");
-                    let input = input.as_str().ok_or_else(failed)?;
                     let mut state = transfers.take().ok_or_else(failed)?;
-                    let reply = state.request(input);
+                    let reply = state.request(&input);
                     transfers.put(state);
                     reply.map(Value::String).ok_or_else(failed)
                 }),
