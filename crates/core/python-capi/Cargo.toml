@@ -12,8 +12,8 @@ autobenches = false
 build = "build.rs"
 
 [dependencies]
-nanocode-libm = { version = "0.0.0", path = "../../patches/libm" }
-nanocode-numeric = { path = "../numeric" }
+nanocode-libm = { version = "1.0.0", path = "../../patches/libm" }
+nanocode-numeric = { version = "1.0.0", path = "../numeric" }
 nanocode-platform.workspace = true
 rustpython-vm.workspace = true
 

@@ -28,6 +28,8 @@ pub enum Mutation {
     SteerBoundaryPerProcess,
     RunSteeredMissing,
     CostDropped,
+    PriorityOmitted,
+    TranscriptRewritten,
     FactsResumeExecutes,
     FactsTurnUnseeded,
     FactsRedispatches,
@@ -67,8 +69,17 @@ pub enum Mutation {
     SessionPathsBeforeInstructions,
     ClearingSkipped,
     CompactionAdvancesOnResume,
+    OverflowCompactionSkipped,
+    CompactionOverflowNotRecovered,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
+    ResumeRebuildsPrefix,
+    ForkPrefixDiverges,
+    ToolsOrderShuffled,
+    ClearingMediaEstimateDiverges,
+    RawThoughtsEchoed,
+    VertexConversationLabelOmitted,
+    GatewayTrajectorySourceOmitted,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -79,6 +90,10 @@ pub fn mutate(mutation: Mutation) {
 
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
+}
+
+pub fn transcript_prefix(old: &[u8], body: &[u8]) -> std::io::Result<usize> {
+    crate::turn::transcript_prefix(std::io::BufReader::new(old), body)
 }
 
 #[doc(hidden)]
@@ -94,6 +109,7 @@ pub fn compaction_decision_for_sim(
             nanocode_agent_core::ModelSelection::default(),
             nanocode_agent_core::Thinking::default(),
         ),
+        fold.fast_mode(),
         (turn, call),
         fold.placed_steers(),
     ))

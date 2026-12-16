@@ -1,4 +1,4 @@
-use crate::types::{PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
+use crate::types::{CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage};
 use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
@@ -21,14 +21,20 @@ const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.341 (external, cli)";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnthropicRequestOptions {
     pub headless: bool,
-    pub cache_one_hour: bool,
+    pub cache_retention: CacheRetention,
 }
 
-fn cache_control_value(one_hour: bool) -> Value {
-    if one_hour {
-        json!({ "type": "ephemeral", "ttl": "1h" })
-    } else {
-        json!({ "type": "ephemeral" })
+fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+    match retention {
+        CacheRetention::None => None,
+        CacheRetention::Short => {
+            if crate::sim::mutated(crate::sim::Mutation::ShortRetentionEmitsLongCache) {
+                Some(json!({ "type": "ephemeral", "ttl": "1h" }))
+            } else {
+                Some(json!({ "type": "ephemeral" }))
+            }
+        }
+        CacheRetention::Long => Some(json!({ "type": "ephemeral", "ttl": "1h" })),
     }
 }
 const MAX_RETRIES: u32 = 6;
@@ -283,22 +289,35 @@ fn build_request_inner(
     options: AnthropicRequestOptions,
     cache_enabled: bool,
 ) -> Value {
-    let cache_control = cache_control_value(options.cache_one_hour);
+    let cache_control = if cache_enabled {
+        cache_control_value(options.cache_retention)
+    } else {
+        None
+    };
     let mut system_blocks: Vec<Value> = Vec::new();
     if is_subscription {
-        system_blocks.push(json!({
+        let mut block = json!({
             "type": "text",
             "text": CLAUDE_CODE_IDENTITY,
-        }));
+        });
+        if let Some(control) = cache_control.as_ref()
+            && let Some(obj) = block.as_object_mut()
+        {
+            obj.insert("cache_control".to_owned(), control.clone());
+        }
+        system_blocks.push(block);
     }
     if !system_prompt.is_empty() {
-        system_blocks.push(json!({
+        let mut block = json!({
             "type": "text",
             "text": system_prompt,
-        }));
-    }
-    if cache_enabled && let Some(Value::Object(last)) = system_blocks.last_mut() {
-        last.insert("cache_control".to_owned(), cache_control.clone());
+        });
+        if let Some(control) = cache_control.as_ref()
+            && let Some(obj) = block.as_object_mut()
+        {
+            obj.insert("cache_control".to_owned(), control.clone());
+        }
+        system_blocks.push(block);
     }
 
     let mut api_tools: Vec<Value> = Vec::with_capacity(tools.len());
@@ -320,8 +339,10 @@ fn build_request_inner(
             Value::String(tool.description.clone()),
         );
         entry.insert("input_schema".to_owned(), input_schema);
-        if cache_enabled && index + 1 == tools.len() {
-            entry.insert("cache_control".to_owned(), cache_control.clone());
+        if index + 1 == tools.len()
+            && let Some(control) = cache_control.as_ref()
+        {
+            entry.insert("cache_control".to_owned(), control.clone());
         }
         api_tools.push(Value::Object(entry));
     }
@@ -389,15 +410,21 @@ fn build_request_inner(
         }
     }
 
-    if cache_enabled
-        && let Some((_, blocks)) = wire_messages
+    if let Some(control) = cache_control
+        && let Some((role, blocks)) = wire_messages.last_mut()
+        && *role == "user"
+        && let Some(obj) = blocks
             .iter_mut()
             .rev()
-            .find(|(role, _)| *role == "user")
-        && let Some(last_block) = blocks.last_mut()
-        && let Some(obj) = last_block.as_object_mut()
+            .find(|block| {
+                !matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
+            .and_then(Value::as_object_mut)
     {
-        obj.insert("cache_control".to_owned(), cache_control);
+        obj.insert("cache_control".to_owned(), control);
     }
 
     let rendered_messages: Vec<Value> = wire_messages
@@ -647,6 +674,7 @@ enum InFlightBlock {
 
 #[derive(Default)]
 struct StreamAccumulator {
+    model_call_index: u32,
     blocks: BTreeMap<usize, InFlightBlock>,
     usage: PiUsage,
     stop_reason: Option<String>,
@@ -661,6 +689,7 @@ impl StreamAccumulator {
         is_subscription: bool,
         events: &AgentEventPublisher,
     ) -> Result<()> {
+        let model_call_index = self.model_call_index;
         let trimmed = data.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return Ok(());
@@ -717,7 +746,7 @@ impl StreamAccumulator {
                             publish_json(
                                 events,
                                 AgentEventKind::AssistantDelta,
-                                json!({ "delta": text }),
+                                crate::types::delta_payload(model_call_index, &text),
                             );
                         }
                         InFlightBlock::Text(text)
@@ -737,7 +766,7 @@ impl StreamAccumulator {
                             publish_json(
                                 events,
                                 AgentEventKind::ReasoningSummaryDelta,
-                                json!({ "delta": thinking }),
+                                crate::types::delta_payload(model_call_index, &thinking),
                             );
                         }
                         InFlightBlock::Thinking {
@@ -795,7 +824,7 @@ impl StreamAccumulator {
                                     publish_json(
                                         events,
                                         AgentEventKind::AssistantDelta,
-                                        json!({ "delta": text }),
+                                        crate::types::delta_payload(model_call_index, &text),
                                     );
                                 }
                                 buf.push_str(text);
@@ -807,7 +836,7 @@ impl StreamAccumulator {
                                     publish_json(
                                         events,
                                         AgentEventKind::ReasoningSummaryDelta,
-                                        json!({ "delta": chunk }),
+                                        crate::types::delta_payload(model_call_index, &chunk),
                                     );
                                 }
                                 text.push_str(chunk);
@@ -922,6 +951,7 @@ impl StreamAccumulator {
             usage: self.usage,
             stop_reason: self.stop_reason,
             reported_model: self.reported_model,
+            provider: Some(crate::types::ProviderKind::Anthropic),
         })
     }
 }
@@ -948,6 +978,17 @@ pub async fn run_stream(
     endpoint: &AnthropicEndpoint,
     body: &Value,
     tools: &[PiToolSpec],
+    events: &AgentEventPublisher,
+) -> Result<PiModelResponse> {
+    run_stream_call(sender, endpoint, body, tools, 0, events).await
+}
+
+pub async fn run_stream_call(
+    sender: &dyn Sender,
+    endpoint: &AnthropicEndpoint,
+    body: &Value,
+    tools: &[PiToolSpec],
+    model_call_index: u32,
     events: &AgentEventPublisher,
 ) -> Result<PiModelResponse> {
     let url = endpoint.messages_url();
@@ -1053,7 +1094,10 @@ pub async fn run_stream(
 
         let mut decoder = SseDecoder::default();
         let mut body_stream = response.body;
-        let mut state = StreamAccumulator::default();
+        let mut state = StreamAccumulator {
+            model_call_index,
+            ..StreamAccumulator::default()
+        };
 
         while let Some(chunk) = body_stream.next().await {
             let bytes = chunk.map_err(|error| {
@@ -1101,7 +1145,7 @@ mod tests {
                         is_subscription,
                         AnthropicRequestOptions {
                             headless: true,
-                            cache_one_hour: false,
+                            cache_retention: CacheRetention::Short,
                         },
                     );
                     assert_eq!(body["model"], model);

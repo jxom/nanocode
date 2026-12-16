@@ -88,7 +88,9 @@ fn run(
                     .reopen_gates(&id, &prepared.model, prepared.thinking, prepared.route)
                     .boxed()
                     .await?;
-                app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
+                if args.tier.is_some() {
+                    app::apply_tier(&agent, &prepared.model, prepared.tier).await?;
+                }
                 (agent, events, Vec::new())
             }
             Some(id) => {

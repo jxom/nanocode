@@ -33,6 +33,20 @@ fn env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn may_list_models(clients: &ModelClients) -> bool {
+    env(MODELS_URL).is_some()
+        || (!clients.supplies_openai()
+            && (env(BASE_URL).is_some()
+                || nanocode_home::AgentHome::from_env().is_ok_and(|home| {
+                    !matches!(
+                        home.nanocode_home()
+                            .join(SAVED_OPENAI_BASE_URL)
+                            .try_exists(),
+                        Ok(false)
+                    )
+                })))
+}
+
 pub fn apply(clients: ModelClients, gateway: bool) -> Result<ModelClients, String> {
     let mut clients = anthropic(clients)?;
     let (endpoint, key) = openai(&clients, gateway)?;
@@ -181,7 +195,9 @@ fn anthropic(clients: ModelClients) -> Result<ModelClients, String> {
             "{ANTHROPIC_BASE_URL} needs NANOCODE_ANTHROPIC_API_KEY, NANOCODE_ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"
         ));
     };
-    let clients = clients.unlisted_models(nanocode::HarnessFamily::Claude);
+    let clients = clients
+        .unlisted_models(nanocode::HarnessFamily::Claude)
+        .with_custom_claude_endpoint();
     let url = format!("{}/messages", base.trim_end_matches('/'));
     nanocode::codex::transport::install_default_rustls_crypto_provider();
     let http = nanocode::claude::ClaudeClient::http_client();

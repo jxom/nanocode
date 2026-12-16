@@ -41,7 +41,7 @@ impl Inner {
         ) else {
             return part;
         };
-        let (key, body, _) = self.formatted(&response.name, key, body, Self::now());
+        let (key, body, _) = self.formatted(&response.name, key, body);
         let mut formatted =
             Part::response_with_parts(response.name.clone(), key, body, response.parts.clone());
         if let Some(held) = formatted.function_response.as_mut() {
@@ -190,6 +190,7 @@ impl Inner {
             prompt_tokens: state.prompt_tokens,
             settings_sent: state.settings_sent,
             usage: state.progress.usage,
+            call_cost: None,
             instruction_revision: state.progress.instruction_revision,
         };
         self.fact_summary(turn, (summary, counters), kept.to_vec(), within)

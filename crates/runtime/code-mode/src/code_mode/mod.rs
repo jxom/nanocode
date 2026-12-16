@@ -870,6 +870,24 @@ impl CodeModeRuntime {
         Some(Ok(cell))
     }
 
+    #[must_use]
+    pub fn never_recorded(&self, session_id: &str, call_id: &str) -> bool {
+        let Some(journals) = &self.journals else {
+            return false;
+        };
+        journals.never_recorded(session_id, call_id)
+            && !self.cells.read(|registry| {
+                registry.live_cells.values().any(|cell| {
+                    cell.record.as_ref().is_some_and(|record| {
+                        record.origin_call_id == call_id
+                            || record.status(|status| {
+                                status.observer_call_id.as_deref() == Some(call_id)
+                            })
+                    })
+                })
+            })
+    }
+
     pub async fn recover_with_updates(
         &self,
         tools: Arc<dyn CodeModeToolset>,
@@ -912,23 +930,31 @@ impl CodeModeRuntime {
         };
         let record = cell.record.clone()?;
         let claim = cell.begin_observation().await.ok()?;
-        let yield_time_ms = record.update(|status| {
+        let (yield_time_ms, persisted_since_ms) = record.update(|status| {
             let observer_yield_ms = status
                 .observer_yield_ms
                 .filter(|_| status.observer_call_id.as_deref() == Some(call_id));
-            let since = status
+            let persisted = status
                 .observer_since_ms
                 .filter(|_| match status.observer_call_id.as_deref() {
                     Some(observer) => observer == call_id,
                     None => record.origin_call_id == call_id,
                 })
-                .unwrap_or_else(replay::wall_ms);
+                .or_else(|| {
+                    (record.origin_call_id == call_id)
+                        .then_some(record.started_at_ms)
+                        .flatten()
+                });
+            let since = persisted.unwrap_or_else(replay::wall_ms);
             status.observer_call_id = Some(call_id.to_owned());
             status.observer_yield_ms = observer_yield_ms;
             status.observer_since_ms = Some(since);
-            observer_yield_ms
-                .unwrap_or(record.yield_time_ms)
-                .saturating_sub(replay::wall_ms().saturating_sub(since))
+            (
+                observer_yield_ms
+                    .unwrap_or(record.yield_time_ms)
+                    .saturating_sub(replay::wall_ms().saturating_sub(since)),
+                persisted,
+            )
         });
         persist_observer(&record).await;
         cell.turn_id
@@ -945,11 +971,17 @@ impl CodeModeRuntime {
                 seen: self.preempt_consumed.load(Ordering::Acquire),
                 consumed: Arc::clone(&self.preempt_consumed),
             });
+        let observation_start = match persisted_since_ms {
+            Some(since) if !crate::sim::mutated(crate::sim::Mutation::ReplayWallTimeResets) => {
+                ObservationStart::WallMs(since)
+            }
+            _ => ObservationStart::Instant(started_at),
+        };
         let yield_after = observer_yield_timeout(Duration::from_millis(yield_time_ms));
         let (mut execution, running) = cell
             .observe(
                 claim,
-                started_at,
+                observation_start,
                 ObservationMode::YieldAfter(yield_after, yield_after, preempt, YieldChoice::Named),
                 record.max_output_tokens,
                 Some((call_id, context.turn_id.as_deref())),
@@ -1161,7 +1193,7 @@ impl CodeModeRuntime {
         let (mut execution, running) = cell
             .observe(
                 claim,
-                started_at,
+                ObservationStart::Instant(started_at),
                 ObservationMode::Started(yield_after, preempt, choice),
                 Some(output_token_budget),
                 Some((&cell.origin_call_id, turn_id.as_deref())),
@@ -1292,7 +1324,7 @@ impl CodeModeRuntime {
             let (mut execution, running) = cell
                 .observe(
                     claim,
-                    started_at,
+                    ObservationStart::Instant(started_at),
                     ObservationMode::Terminate,
                     output_token_budget,
                     Some((call_id, context.turn_id())),
@@ -1314,7 +1346,7 @@ impl CodeModeRuntime {
         let (mut execution, running) = cell
             .observe(
                 claim,
-                started_at,
+                ObservationStart::Instant(started_at),
                 ObservationMode::YieldAfter(yield_time, quiet_until, Some(preempt), choice),
                 output_token_budget,
                 Some((call_id, context.turn_id())),
@@ -1814,7 +1846,7 @@ impl LiveCell {
     async fn observe(
         self: &Arc<Self>,
         claim: Arc<()>,
-        started_at: Instant,
+        started_at: ObservationStart,
         mode: ObservationMode,
         max_output_tokens: Option<usize>,
         carrier: Option<(&str, Option<&str>)>,
@@ -1889,7 +1921,7 @@ impl LiveCell {
         let _ = self
             .observe(
                 claim,
-                nanocode_platform::now(),
+                ObservationStart::Instant(nanocode_platform::now()),
                 ObservationMode::Terminate,
                 None,
                 None,
@@ -1983,11 +2015,29 @@ enum ObservationMode {
     Terminate,
 }
 
+#[derive(Clone, Copy)]
+enum ObservationStart {
+    Instant(Instant),
+    WallMs(u64),
+}
+
+impl ObservationStart {
+    fn elapsed_secs(self) -> f64 {
+        match self {
+            Self::Instant(started_at) => nanocode_platform::elapsed(started_at).as_secs_f64(),
+            Self::WallMs(since) => {
+                Duration::from_millis(nanocode_platform::unix_millis().saturating_sub(since))
+                    .as_secs_f64()
+            }
+        }
+    }
+}
+
 enum Watch {
     Observe {
         cell: Arc<LiveCell>,
         claim: Arc<()>,
-        started_at: Instant,
+        started_at: ObservationStart,
         mode: ObservationMode,
         max_output_tokens: Option<usize>,
         carrier: Option<(String, Option<String>)>,
@@ -2211,7 +2261,7 @@ async fn relay_cell_updates(
 async fn observe_cell(
     cell: &LiveCell,
     observation: &mut CellObservationState,
-    started_at: Instant,
+    started_at: ObservationStart,
     mode: ObservationMode,
     max_output_tokens: Option<usize>,
     carrier: Option<(&str, Option<&str>)>,
@@ -2254,7 +2304,7 @@ async fn observe_cell(
 async fn observe_updates(
     cell: &LiveCell,
     observation: &mut CellObservationState,
-    started_at: Instant,
+    started_at: ObservationStart,
     mode: ObservationMode,
     max_output_tokens: Option<usize>,
     observer: &mut dyn CodeModeObserver,
@@ -2831,7 +2881,7 @@ fn nothing_to_report(observation: &CellObservationState) -> bool {
 async fn yielded_observation(
     tools: &dyn CodeModeToolset,
     cell_id: u64,
-    started_at: Instant,
+    started_at: ObservationStart,
     observation: &mut CellObservationState,
     max_output_tokens: Option<usize>,
 ) -> (CodeModeExecution, bool) {
@@ -2918,7 +2968,7 @@ async fn running_status(tools: &dyn CodeModeToolset, call: &RunningCall) -> Stri
 fn running_observation(
     tools: &dyn CodeModeToolset,
     cell_id: u64,
-    started_at: Instant,
+    started_at: ObservationStart,
     content: Vec<ToolOutputContent>,
     max_output_tokens: Option<usize>,
     nested_calls: Vec<ObservedNestedCall>,
@@ -2948,7 +2998,7 @@ fn terminated_execution(
         tools,
         "Script terminated",
         true,
-        started_at,
+        ObservationStart::Instant(started_at),
         Vec::new(),
         Some(output_token_budget),
         Vec::new(),
@@ -2961,7 +3011,7 @@ fn observed_execution(
     tools: &dyn CodeModeToolset,
     status: &str,
     success: bool,
-    started_at: Instant,
+    started_at: ObservationStart,
     mut content: Vec<ToolOutputContent>,
     max_output_tokens: Option<usize>,
     nested_calls: Vec<ObservedNestedCall>,
@@ -2978,11 +3028,7 @@ fn observed_execution(
     let (content, truncated) = output::truncate_content(content, max_output_tokens);
     CodeModeExecution {
         cell: None,
-        output: with_status(
-            status,
-            nanocode_platform::elapsed(started_at).as_secs_f64(),
-            content,
-        ),
+        output: with_status(status, started_at.elapsed_secs(), content),
         success,
         nested_calls: ordered_calls(nested_calls),
         notifications,

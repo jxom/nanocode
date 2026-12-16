@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, UsdAmount};
+use nanocode_agent_types::{ClaudeTokens, EstimatedUsdCost, ServiceTier, UsdAmount};
 use nanocode_sync::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1948,9 +1948,18 @@ impl MessagesRequest {
         &mut self,
         messages: &[M],
     ) -> Result<(), ClaudeError> {
+        self.cache_system_prefix_for(messages, false)
+    }
+
+    #[doc(hidden)]
+    pub fn cache_system_prefix_for<M: WireMessage>(
+        &mut self,
+        messages: &[M],
+        subscription: bool,
+    ) -> Result<(), ClaudeError> {
         let layout = MessageLayout::of(messages);
-        self.cache_system_tail_with(layout, false)?;
-        self.cache_tools_tail_with(layout, false, CACHE_BREAKPOINTS - 1)
+        self.cache_system_tail_with(layout, subscription)?;
+        self.cache_tools_tail_with(layout, subscription, CACHE_BREAKPOINTS - 1)
     }
 
     #[doc(hidden)]
@@ -2346,6 +2355,8 @@ pub struct Usage {
     pub iterations: Vec<UsageIteration>,
     #[serde(default, skip_serializing_if = "no_tokens")]
     pub hedge_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
 }
 
 const fn no_tokens(tokens: &u64) -> bool {
@@ -2382,6 +2393,21 @@ impl Usage {
                 total.ephemeral_1h_input_tokens += created.ephemeral_1h_input_tokens;
             }
         }
+    }
+
+    #[must_use]
+    pub fn served_fast(&self, requested: Option<Speed>) -> bool {
+        if crate::sim::mutated(crate::sim::Mutation::ServedSpeedIgnored) {
+            return requested == Some(Speed::Fast);
+        }
+        let tier = |speed| match speed {
+            Speed::Fast => ServiceTier::Fast,
+            Speed::Standard => ServiceTier::Standard,
+        };
+        requested
+            .map_or(ServiceTier::Standard, tier)
+            .served(self.speed.map(tier))
+            != ServiceTier::Standard
     }
 
     #[must_use]
@@ -2432,6 +2458,8 @@ pub struct UsageDelta {
     pub cost: Option<UsdAmount>,
     #[serde(default)]
     pub iterations: Vec<UsageIteration>,
+    #[serde(default)]
+    pub speed: Option<Speed>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2910,8 +2938,10 @@ pub struct ClaudeClient {
     subscription_compatibility: bool,
     subscription_identity: Arc<SubscriptionIdentity>,
     subscription_session: Arc<str>,
+    prompt_cache_key: Option<Arc<str>>,
 
     subscription_cache_tail: bool,
+    request_gzip: bool,
     gzip_rejected: Arc<std::sync::atomic::AtomicBool>,
     http_layer: Option<Arc<dyn transport::Layer>>,
     root: Option<Arc<Root>>,
@@ -2967,7 +2997,9 @@ impl ClaudeClient {
             subscription_compatibility: false,
             subscription_identity: Arc::default(),
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
+            prompt_cache_key: None,
             subscription_cache_tail: true,
+            request_gzip: false,
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
@@ -2979,6 +3011,7 @@ impl ClaudeClient {
     pub fn http_client() -> HttpClient {
         nanocode_tls::install_default_rustls_crypto_provider();
         nanocode_http::Client::builder()
+            .http1_header_order(transport::HTTP1_HEADER_ORDER)
             .connect_timeout(MESSAGES_CONNECT_TIMEOUT)
             .read_timeout(MESSAGES_STREAM_IDLE_TIMEOUT)
             .head_timeout(MESSAGES_HEAD_TIMEOUT)
@@ -2998,6 +3031,7 @@ impl ClaudeClient {
     ) -> Result<Self, nanocode_http::Error> {
         nanocode_tls::install_default_rustls_crypto_provider();
         let http = nanocode_http::Client::builder()
+            .http1_header_order(transport::HTTP1_HEADER_ORDER)
             .connect_timeout(connect_timeout)
             .read_timeout(idle_timeout)
             .default_headers(nanocode_http::accept_encoding(
@@ -3021,7 +3055,9 @@ impl ClaudeClient {
             subscription_compatibility: false,
             subscription_identity: Arc::default(),
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
+            prompt_cache_key: None,
             subscription_cache_tail: true,
+            request_gzip: false,
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
@@ -3041,7 +3077,9 @@ impl ClaudeClient {
             subscription_compatibility: false,
             subscription_identity: Arc::default(),
             subscription_session: Arc::from(nanocode_platform::uuid_v4().to_string()),
+            prompt_cache_key: None,
             subscription_cache_tail: true,
+            request_gzip: false,
             gzip_rejected: Arc::default(),
             http_layer: None,
             root: None,
@@ -3049,8 +3087,21 @@ impl ClaudeClient {
     }
 
     #[must_use]
+    pub const fn with_request_gzip(mut self, enabled: bool) -> Self {
+        self.request_gzip = enabled;
+        self
+    }
+
+    #[must_use]
     pub fn with_transport(mut self, transport: impl transport::HttpTransport) -> Self {
         self.http = HttpConnection::Transport(Arc::new(transport));
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_prompt_cache_key(mut self, key: &str) -> Self {
+        self.prompt_cache_key = (!key.trim().is_empty()).then(|| Arc::from(key));
         self
     }
 
@@ -3482,9 +3533,13 @@ impl ClaudeClient {
                 None
             };
             let active = resolved.as_ref().unwrap_or(wire);
+            let cache_key = self
+                .prompt_cache_key
+                .as_deref()
+                .unwrap_or(&self.subscription_session);
             Some(openai_responses::build_request_body(
                 active.sent_body().as_bytes(),
-                &self.subscription_session,
+                cache_key,
                 true,
             )?)
         } else {
@@ -3664,6 +3719,7 @@ impl ClaudeClient {
 
     fn gzip_request_body(&self, bytes: usize) -> bool {
         cfg!(not(target_family = "wasm"))
+            && self.request_gzip
             && matches!(self.http, HttpConnection::Client(_))
             && bytes >= GZIP_MIN_BODY_BYTES
             && !self
@@ -6171,6 +6227,9 @@ impl MessageAccumulator {
                 }
                 if let Some(cost) = usage.cost {
                     self.message.usage.cost = Some(cost);
+                }
+                if let Some(speed) = usage.speed {
+                    self.message.usage.speed = Some(speed);
                 }
                 self.message.usage.iterations = usage.iterations;
                 self.message.usage.count_iterations();

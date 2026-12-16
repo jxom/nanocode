@@ -8,8 +8,7 @@ use std::{
 use nanocode::{
     AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, PromptRequest,
     PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer, RunnerServerConfig,
-    RunnerStatus, ScopedAgentUpdate, ServiceTier, SessionCheckpoint, Thinking, TurnControl,
-    TurnResult,
+    RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl, TurnResult,
     agent::{
         Agent, AgentEvents,
         events::{AgentEvent, AgentEventKind, SharedTextDelta, TextDeltaRef, TimedAgentEvent},
@@ -3566,9 +3565,9 @@ impl App {
         Ok(match self.route {
             _ if *family == self.model.family() => (self.route, self.model.clone()),
             Route::Tempo => (Route::Tempo, crate::host::on_harness(&self.model, family)),
-            Route::Native | Route::Boundless | Route::OpenCodeGo => (
+            Route::Native | Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => (
                 Route::Native,
-                self.host.config.clients.default_model(family)?,
+                self.host.config.clients.default_model(Some(family))?,
             ),
         })
     }

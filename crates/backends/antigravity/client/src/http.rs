@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const USER_AGENT_GATEWAY: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=gateway)";
-pub const USER_AGENT_API_KEY: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=api_key)";
+pub const USER_AGENT_GATEWAY: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=gateway)";
+pub const USER_AGENT_API_KEY: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=api_key)";
 pub const GATEWAY_TIER: &str = "CiphbnRpZ3Jhdml0eS5jbGlfZ2F0ZXdheS5lbnZfcHJvZC50aWVyX3BhaWQ=";
-pub const USER_AGENT_VERTEX: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=vertex_ai)";
-pub const USER_AGENT_VERTEX_EXPRESS: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=vertex_express)";
+pub const USER_AGENT_VERTEX: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=vertex_ai)";
+pub const USER_AGENT_VERTEX_EXPRESS: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=vertex_express)";
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const VERTEX_GLOBAL_BASE_URL: &str = "https://aiplatform.googleapis.com";
 pub const VERTEX_GLOBAL_LOCATION: &str = "global";
@@ -33,7 +33,7 @@ pub const SERVICE_DISABLED_BACKOFF: [Duration; 2] =
     [Duration::from_secs(5), Duration::from_secs(15)];
 pub const SUBSCRIPTION_LOGIN_COMMAND: &str = "nanocode login google";
 pub const SUBSCRIPTION_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com";
-pub const USER_AGENT_SUBSCRIPTION: &str = "antigravity/cli/1.5.13 (aidev_client; os_type=linux; arch=amd64; cl=1025641825; auth_method=consumer)";
+pub const USER_AGENT_SUBSCRIPTION: &str = "antigravity/cli/1.5.30 (aidev_client; os_type=linux; arch=amd64; cl=1042669935; auth_method=consumer)";
 pub const PLAN_USER_AGENT: &str = concat!("nanocode/", env!("CARGO_PKG_VERSION"));
 const LISTED_FAILURES: usize = 6;
 
@@ -339,6 +339,25 @@ impl ClientError {
             | Self::SubscriptionAuth(_)
             | Self::PlanAuth(_) => false,
         }
+    }
+
+    pub fn is_context_overflow(&self) -> bool {
+        let Self::Status {
+            status: 400, body, ..
+        } = self
+        else {
+            return false;
+        };
+        let lower = body.to_ascii_lowercase();
+        assert!(body.is_empty() == lower.is_empty());
+        assert!(!lower.is_empty() || body.is_empty());
+        lower.contains("exceeds the maximum number of tokens")
+            || (lower.contains("input token count") && lower.contains("exceed"))
+            || lower.contains("prompt is too long")
+            || lower.contains("context_length_exceeded")
+            || lower.contains("maximum context length")
+            || lower.contains("exceeds the context window")
+            || lower.contains("exceed context limit")
     }
 
     pub fn failure(&self) -> Failure {
@@ -1081,11 +1100,37 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    fn is_default_gemini_api(&self) -> bool {
+        self.endpoint.route == Route::GeminiApi
+            && self.endpoint.base_url.trim_end_matches('/') == DEFAULT_BASE_URL
+    }
+
     fn request_body<'a>(&self, model: &str, body: &'a str) -> Result<Cow<'a, str>, ClientError> {
         let project = match &self.endpoint.route {
             Route::Antigravity { project } => project,
             Route::GoogleAiPlan => return plan::request(model, body).map(Cow::Owned),
-            Route::GeminiApi | Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
+            Route::GeminiApi => {
+                if self.is_default_gemini_api()
+                    && !crate::sim::mutated(crate::sim::Mutation::GeminiApiSessionIdOmitted)
+                    && let Ok(mut request) =
+                        serde_json::from_str::<serde_json::Map<String, Value>>(body)
+                    && !request.contains_key("sessionId")
+                    && let Some(cascade) = request
+                        .get("labels")
+                        .and_then(|labels| labels.get("cascade_id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                {
+                    request.insert(
+                        "sessionId".to_owned(),
+                        Value::String(session_identity(&cascade)),
+                    );
+                    return Ok(Cow::Owned(Value::Object(request).to_string()));
+                }
+                return Ok(Cow::Borrowed(body));
+            }
+            Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
                 return Ok(Cow::Borrowed(body));
             }
         };
@@ -1104,16 +1149,20 @@ impl Client {
         if request.contains_key("cachedContent") {
             return Err(subscription_cached_content());
         }
-        let cascade = request
-            .get("labels")
-            .and_then(|labels| labels.get("cascade_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(session_identity);
+        let cascade = (!crate::sim::mutated(crate::sim::Mutation::SubscriptionSessionConstant))
+            .then(|| {
+                request
+                    .get("labels")
+                    .and_then(|labels| labels.get("cascade_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(session_identity)
+            })
+            .flatten();
         let session = cascade
             .as_deref()
             .or(self.subscription_session.as_deref())
-            .expect("subscription session")
+            .ok_or_else(|| ClientError::InvalidRequest("missing subscription session".into()))?
             .to_owned();
         request
             .entry("sessionId")
@@ -1199,7 +1248,7 @@ impl Client {
             }
         })
         .await
-        .map(|(reply, _)| reply)
+        .map(|(reply, _, _)| reply)
     }
 
     pub async fn stream_contents(
@@ -1216,7 +1265,7 @@ impl Client {
             }
         })
         .await
-        .map(|(reply, _)| reply)
+        .map(|(reply, _, _)| reply)
     }
 
     pub async fn stream_contents_events(
@@ -1226,6 +1275,18 @@ impl Client {
         facts: &BodyFacts,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<(Reply, u32), ClientError> {
+        self.stream_contents_with_tier(model, body, facts, on_event)
+            .await
+            .map(|(reply, attempt, _)| (reply, attempt))
+    }
+
+    pub async fn stream_contents_with_tier(
+        &self,
+        model: &str,
+        body: ContentsBody,
+        facts: &BodyFacts,
+        on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
+    ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         let body = self.contents_body(model, body, facts)?;
         self.stream_request(model, &body, on_event).await
     }
@@ -1246,7 +1307,27 @@ impl Client {
                 let text = body.encode().map_err(encode)?;
                 return plan::request(model, &text).map(RequestBody::from);
             }
-            Route::GeminiApi | Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
+            Route::GeminiApi => {
+                if self.is_default_gemini_api()
+                    && !crate::sim::mutated(crate::sim::Mutation::GeminiApiSessionIdOmitted)
+                    && let Some(cascade) = facts
+                        .trajectory
+                        .as_ref()
+                        .map(|trajectory| trajectory.cascade.as_str())
+                        .filter(|id| !id.is_empty())
+                {
+                    let field = format!(
+                        ", \"sessionId\":{}",
+                        Value::String(session_identity(cascade))
+                    );
+                    return body
+                        .wrapped("", &field, "")
+                        .into_request_body(stream)
+                        .map_err(encode);
+                }
+                return body.into_request_body(stream).map_err(encode);
+            }
+            Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
                 return body.into_request_body(stream).map_err(encode);
             }
         };
@@ -1274,10 +1355,20 @@ impl Client {
         if model.starts_with("gemini-2") && facts.thinking_level {
             return Err(gemini_2_thinking_level());
         }
-        let session = self
-            .subscription_session
-            .as_ref()
-            .expect("subscription session");
+        let cascade = (!crate::sim::mutated(crate::sim::Mutation::SubscriptionSessionConstant))
+            .then(|| {
+                facts
+                    .trajectory
+                    .as_ref()
+                    .map(|trajectory| trajectory.cascade.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(session_identity)
+            })
+            .flatten();
+        let session = cascade
+            .as_deref()
+            .or(self.subscription_session.as_deref())
+            .ok_or_else(|| ClientError::InvalidRequest("missing subscription session".into()))?;
         let text = |value: &str| Value::String(value.to_owned()).to_string();
         let request_id = match facts
             .trajectory
@@ -1318,7 +1409,7 @@ impl Client {
         model: &str,
         body: &RequestBody,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
-    ) -> Result<(Reply, u32), ClientError> {
+    ) -> Result<(Reply, u32, Option<bool>), ClientError> {
         let path = self
             .endpoint
             .model_path(model, "streamGenerateContent?alt=sse");
@@ -1330,7 +1421,7 @@ impl Client {
         let result = loop {
             on_event(StreamEvent::AttemptStarted { attempt });
             match self.stream_once(&path, body, attempt, on_event).await {
-                Ok(reply) => break Ok((reply, attempt)),
+                Ok((reply, priority)) => break Ok((reply, attempt, priority)),
                 Err(Attempt::ServiceDisabled(error)) => {
                     let Some(wait) = disabled.next() else {
                         break Err(error);
@@ -1385,15 +1476,22 @@ impl Client {
         body: &RequestBody,
         attempt: u32,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
-    ) -> Result<Reply, Attempt> {
+    ) -> Result<(Reply, Option<bool>), Attempt> {
         let started = nanocode_platform::now();
         let response = self.send_once(Method::POST, path, body).await?;
         let send_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         on_event(StreamEvent::ResponseHeaders { attempt, send_ns });
         if self.endpoint.route == Route::GoogleAiPlan {
-            return plan_events(response.body, on_event).await;
+            return plan_events(response.body, on_event)
+                .await
+                .map(|reply| (reply, None));
         }
+        let mut priority = response
+            .headers
+            .get("x-gemini-service-tier")
+            .and_then(|value| value.to_str().ok())
+            .and_then(priority_tier);
         let mut body = response.body;
         let mut decoder = SseDecoder::default();
         let mut reply = Reply::default();
@@ -1421,6 +1519,17 @@ impl Client {
             for event in events {
                 if event.trim().is_empty() || event.trim() == "[DONE]" {
                     continue;
+                }
+                if priority.is_none() && event.contains("\"serviceTier\"") {
+                    priority = serde_json::from_str::<Value>(&event)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("usageMetadata")?
+                                .get("serviceTier")?
+                                .as_str()
+                                .and_then(priority_tier)
+                        });
                 }
                 let response = match self.endpoint.route {
                     Route::Antigravity { .. } => {
@@ -1456,7 +1565,17 @@ impl Client {
                 true => Attempt::Fatal(error),
             });
         }
-        Ok(reply)
+        Ok((reply, priority))
+    }
+}
+
+const fn priority_tier(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("priority") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("standard") {
+        Some(false)
+    } else {
+        None
     }
 }
 

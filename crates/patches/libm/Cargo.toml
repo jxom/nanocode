@@ -1,10 +1,11 @@
 [package]
 name = "nanocode-libm"
 edition = "2024"
-version = "0.0.0"
+version = "1.0.0"
+repository = "https://github.com/nanocodexyz/nanocode"
 # libm's license (LICENSE.txt): MIT.
 license = "MIT"
-publish = false
+publish = true
 description = "Portable math: libm 0.2.16 (D3174), pow from musl, and V8's fdlibm (src/base/ieee754.cc) for exp, log, trig, hyperbolic, cbrt, atan2 and hypot so Math rounds as V8 does."
 
 [lib]

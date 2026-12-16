@@ -8,7 +8,7 @@ use nanocode_tui::{
     theme::Theme,
 };
 
-use crate::{host::Route, opencode_go::OpenCodeGo, tempo::Tempo};
+use crate::{host::Route, opencode_go::OpenCodeGo, openrouter::OpenRouter, tempo::Tempo};
 
 pub type Choices = Vec<Option<(Route, ModelSelection)>>;
 
@@ -21,24 +21,7 @@ pub struct Group {
 pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
     let mut groups = HarnessFamily::builtin()
         .into_iter()
-        .map(|family| {
-            let (models, note): (Vec<ModelSelection>, _) = match clients.codex_models() {
-                Some(Ok(served)) if family == HarnessFamily::Codex => (
-                    served.iter().copied().map(ModelSelection::Codex).collect(),
-                    None,
-                ),
-                Some(Err(note)) if family == HarnessFamily::Codex => (Vec::new(), Some(note)),
-                _ => (family.models().collect(), None),
-            };
-            Group {
-                title: family_label(&family).to_owned(),
-                note,
-                models: models
-                    .into_iter()
-                    .map(|model| (Route::Native, model, None))
-                    .collect(),
-            }
-        })
+        .map(|family| builtin_group(&family, clients))
         .collect::<Vec<_>>();
     let gemini = AntigravityHarness::selection(DEFAULT_MODEL);
     groups.push(Group {
@@ -81,7 +64,67 @@ pub fn catalog(clients: &crate::host::ModelClients) -> Vec<Group> {
                 .collect(),
         });
     }
+    if let Some(openrouter) = clients.openrouter_models() {
+        let (models, note) = match openrouter.group() {
+            Ok(models) => (models, None),
+            Err(note) => (Vec::new(), Some(note)),
+        };
+        groups.push(Group {
+            title: format!("OpenRouter · {}", OpenRouter::ABOUT),
+            note,
+            models: models
+                .into_iter()
+                .map(|(model, about)| (Route::OpenRouter, model, about))
+                .collect(),
+        });
+    }
     groups
+}
+
+fn builtin_group(family: &HarnessFamily, clients: &crate::host::ModelClients) -> Group {
+    let mut title = family_label(family).to_owned();
+    let (models, note) = match family {
+        family if *family == HarnessFamily::Codex => match clients.codex_models() {
+            Some(Ok(served)) => {
+                if let Some(url) = clients.codex_listing_url() {
+                    title = format!("{title} · listed by {}", listing_host(url));
+                }
+                (
+                    served.iter().copied().map(ModelSelection::Codex).collect(),
+                    None,
+                )
+            }
+            Some(Err(note)) => (Vec::new(), Some(note)),
+            None => (family.models().collect(), None),
+        },
+        family if *family == HarnessFamily::Claude && clients.has_custom_claude_endpoint() => {
+            title.push_str(" · built-in catalogue");
+            (
+                family.models().collect(),
+                Some("The configured Anthropic endpoint may serve other models.".to_owned()),
+            )
+        }
+        _ => (family.models().collect(), None),
+    };
+    Group {
+        title,
+        note,
+        models: models
+            .into_iter()
+            .map(|model| (Route::Native, model, None))
+            .collect(),
+    }
+}
+
+fn listing_host(url: &str) -> String {
+    if let Ok(url) = nanocode_http::Url::parse(url)
+        && let Some(host) = url.host_str()
+    {
+        return url
+            .port()
+            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+    }
+    "configured endpoint".to_owned()
 }
 
 pub(crate) fn family_label(family: &HarnessFamily) -> &'static str {

@@ -2,6 +2,7 @@ mod agents;
 #[cfg(unix)]
 mod alloc;
 mod antigravitydurable;
+mod audit_parity;
 mod board;
 mod board_brief;
 mod board_shards;
@@ -13,9 +14,12 @@ mod capture;
 mod cellcalls;
 mod children;
 mod claudefacts;
+mod cold_resume_wire;
+mod computer_fast;
 mod controlplane;
 mod cost;
 mod credential_pool;
+mod cross_provider_parity;
 mod disk;
 mod dispatcher;
 mod dlog;
@@ -61,7 +65,9 @@ mod nestedmeta;
 mod network;
 mod partitions;
 mod pgpool;
+mod pi_parity;
 mod plog;
+mod prompt_cache;
 mod refusals;
 mod repocache;
 mod requestclose;
@@ -96,9 +102,6 @@ mod tidy_wiring;
 mod turns;
 mod websocket;
 mod whole;
-mod audit_parity;
-mod cross_provider_parity;
-mod pi_parity;
 mod wire_parity;
 mod wiring;
 mod workspacecrash;
@@ -114,6 +117,7 @@ use std::{collections::BTreeMap, ops::Range, process::ExitCode};
 use crate::{
     agents::{AgentStats, AgentsMutation},
     antigravitydurable::{AntigravityMutation, AntigravityStats},
+    audit_parity::{AuditParityMutation, AuditParityStats},
     board::{BoardMutation, BoardStats},
     board_brief::{BriefMutation as BoardBriefMutation, BriefStats as BoardBriefStats},
     board_shards::{ShardsMutation, ShardsStats},
@@ -121,9 +125,12 @@ use crate::{
     board_sync::{SyncMutation as BoardSyncMutation, SyncStats as BoardSyncStats},
     cellcalls::{CellCallsMutation, CellCallsStats},
     children::ChildMutation,
+    cold_resume_wire::{ColdResumeWireMutation, ColdResumeWireStats},
+    computer_fast::{ComputerFastMutation, ComputerFastStats},
     controlplane::{ControlplaneMutation, ControlplaneStats},
     cost::{CostMutation, CostStats},
     credential_pool::{CredentialPoolMutation, CredentialPoolStats},
+    cross_provider_parity::{CrossProviderParityMutation, CrossProviderParityStats},
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
@@ -149,7 +156,9 @@ use crate::{
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
+    pi_parity::{PiParityMutation, PiParityStats},
     plog::{PlogMutation, PlogStats},
+    prompt_cache::{PromptCacheMutation, PromptCacheStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
@@ -164,9 +173,6 @@ use crate::{
     turns::{Invariant, PolicyKind, TurnMutation, TurnOptions, TurnStats},
     websocket::{WebSocketMutation, WebSocketStats},
     whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
-    audit_parity::{AuditParityMutation, AuditParityStats},
-    cross_provider_parity::{CrossProviderParityMutation, CrossProviderParityStats},
-    pi_parity::{PiParityMutation, PiParityStats},
     wire_parity::{WireParityMutation, WireParityStats},
     workspacecrash::{WorkspaceCrashMutation, WorkspaceCrashStats},
     workspacefs::{WorkspaceFsMutation, WorkspaceFsStats},
@@ -214,6 +220,7 @@ enum Scenario {
     Cost,
     Plog,
     Secrets,
+    ComputerFast,
     BoardShards,
     HandRouter,
     WorkspaceHost,
@@ -244,6 +251,8 @@ enum Scenario {
     AuditParity,
     CrossProviderParity,
     PiParity,
+    ColdResumeWire,
+    PromptCache,
     WireParity,
     HarnessBisect,
     Formats,
@@ -288,6 +297,7 @@ struct Args {
     cost: CostMutation,
     plog: PlogMutation,
     secrets: SecretsMutation,
+    computer_fast: ComputerFastMutation,
     mcp_events: McpEventsSimMutation,
     board_shards: ShardsMutation,
     hand_router: HandRouterMutation,
@@ -322,6 +332,8 @@ struct Args {
     audit_parity: AuditParityMutation,
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
+    cold_resume_wire: ColdResumeWireMutation,
+    prompt_cache: PromptCacheMutation,
     wire_parity: WireParityMutation,
     harness_bisect: HarnessBisectMutation,
     formats: FormatsMutation,
@@ -341,7 +353,7 @@ type Caught = BTreeMap<Invariant, (u64, u64, (u64, u64))>;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|cell_calls|long_thread|log_query|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|mcp_events|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|hand_auto|nested_meta|gc_unwind|interp_drop|credential_pool|held_await|slog|write_set|scope|pg_pool|formats|memory|shard_pack|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
+        "usage: nanocode-sim --tidy | --mutations | (--seed S | --seeds A..B) [--scenario agents|turns|runtime|websocket|http_server|alloc|egress|mpp|sync|streams|cell_calls|long_thread|log_query|request_close|host_interrupt|steer_carry|antigravity_durable|inbox_stress|capture|shell_stop|shell_memory|executor|dns|board|board_shards|controlplane|cost|plog|secrets|computer_fast|mcp_events|hand_router|workspace_host|board_sync|dispatcher|board_steer|board_brief|workspace_fs|repo_cache|workspace_sql|git_remote|workspace_stack|workspace_crash|live|partitions|lease|durable|scale|hand_auto|nested_meta|gc_unwind|interp_drop|credential_pool|held_await|slog|write_set|scope|pg_pool|formats|memory|shard_pack|audit_parity|cross_provider_parity|pi_parity|wire_parity|harness_bisect] [--ops N] [--twice] [--seed-lines] [--jobs N] [--verbose]\n       turns: [--mutation {}] [--without {}]... [--live-seqs temporary|floor|gap|reuse] [--calm] [--policy gatelog|turnlog] [--row-limit BYTES] [--reopen-row-limit BYTES] [--chain-bytes BYTES] [--long TURNS] [--snapshot-ratio K] [--snapshot-rows N] [--takeover] [--retain TURNS] [--state-bytes N] [--event-bytes N] [--owners N]\n       runtime: [--store memory|sql|log] [--deferred-start] [--calm] [--wire transport|http] [--children local|remote] [--child-cancel-unsent-once] [--mutation {}|{}]\n       agents: [--mutation {}]
        websocket: [--mutation {}]
        http_server: [--mutation {}]
        alloc: [--mutation overstate_size|forget_free|scribble]
@@ -361,6 +373,7 @@ fn usage() -> ExitCode {
        cost: [--mutation {}]
        plog: [--mutation {}]
        secrets: [--mutation {}]
+       computer_fast: [--mutation {}]
        mcp_events: [--mutation {}]
        board_shards: [--mutation {}] | --board-shards-bench [RTT_US [ROW_US [BATCH [PARTITIONS [WRITERS]]]]]
        hand_router: [--mutation {}]
@@ -412,6 +425,7 @@ fn usage() -> ExitCode {
         CostMutation::names(),
         plog::names(),
         secrets::names(),
+        computer_fast::names(),
         mcp_events::names(),
         ShardsMutation::names(),
         HandRouterMutation::names(),
@@ -508,6 +522,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cost = CostMutation::None;
     let mut plog = PlogMutation::None;
     let mut secrets = SecretsMutation::None;
+    let mut computer_fast = ComputerFastMutation::None;
     let mut mcp_events = McpEventsSimMutation::None;
     let mut board_shards = ShardsMutation::None;
     let mut hand_router = HandRouterMutation::None;
@@ -542,6 +557,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut audit_parity = AuditParityMutation::None;
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
+    let mut cold_resume_wire = ColdResumeWireMutation::None;
+    let mut prompt_cache = PromptCacheMutation::None;
     let mut wire_parity = WireParityMutation::None;
     let mut harness_bisect = HarnessBisectMutation::None;
     let mut formats = FormatsMutation::None;
@@ -654,6 +671,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "cost" => Scenario::Cost,
                     "plog" => Scenario::Plog,
                     "secrets" => Scenario::Secrets,
+                    "computer_fast" => Scenario::ComputerFast,
                     "mcp_events" => Scenario::McpEvents,
                     "board_shards" => Scenario::BoardShards,
                     "hand_router" => Scenario::HandRouter,
@@ -682,6 +700,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "audit_parity" => Scenario::AuditParity,
                     "cross_provider_parity" => Scenario::CrossProviderParity,
                     "pi_parity" => Scenario::PiParity,
+                    "cold_resume_wire" => Scenario::ColdResumeWire,
+                    "prompt_cache" => Scenario::PromptCache,
                     "wire_parity" => Scenario::WireParity,
                     "harness_bisect" => Scenario::HarnessBisect,
                     "formats" => Scenario::Formats,
@@ -746,6 +766,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::LogQuery, Some(name)) => log_query = LogQueryMutation::parse(name)?,
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
+        (Scenario::ComputerFast, Some(name)) => computer_fast = ComputerFastMutation::parse(name)?,
         (Scenario::McpEvents, Some(name)) => mcp_events = McpEventsSimMutation::parse(name)?,
         (Scenario::BoardShards, Some(name)) => board_shards = ShardsMutation::parse(name)?,
         (Scenario::HandRouter, Some(name)) => hand_router = HandRouterMutation::parse(name)?,
@@ -786,6 +807,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
             cross_provider_parity = CrossProviderParityMutation::parse(name)?;
         }
         (Scenario::PiParity, Some(name)) => pi_parity = PiParityMutation::parse(name)?,
+        (Scenario::ColdResumeWire, Some(name)) => {
+            cold_resume_wire = ColdResumeWireMutation::parse(name)?;
+        }
+        (Scenario::PromptCache, Some(name)) => prompt_cache = PromptCacheMutation::parse(name)?,
         (Scenario::WireParity, Some(name)) => wire_parity = WireParityMutation::parse(name)?,
         (Scenario::HarnessBisect, Some(name)) => {
             harness_bisect = HarnessBisectMutation::parse(name)?;
@@ -853,6 +878,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cost,
         plog,
         secrets,
+        computer_fast,
         mcp_events,
         board_shards,
         hand_router,
@@ -887,6 +913,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
         audit_parity,
         cross_provider_parity,
         pi_parity,
+        cold_resume_wire,
+        prompt_cache,
         wire_parity,
         harness_bisect,
         formats,
@@ -986,6 +1014,9 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::Secrets {
         return secrets::replay(seed, args.secrets);
     }
+    if args.scenario == Scenario::ComputerFast {
+        return computer_fast::replay(seed, args.computer_fast);
+    }
     if args.scenario == Scenario::McpEvents {
         return mcp_events::replay(seed, args.mcp_events);
     }
@@ -1051,6 +1082,12 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::PiParity {
         return pi_parity::replay(seed, args.pi_parity);
+    }
+    if args.scenario == Scenario::ColdResumeWire {
+        return cold_resume_wire::replay(seed, args.cold_resume_wire);
+    }
+    if args.scenario == Scenario::PromptCache {
+        return prompt_cache::replay(seed, args.prompt_cache);
     }
     if args.scenario == Scenario::WireParity {
         return wire_parity::replay(seed, args.wire_parity);
@@ -1405,6 +1442,7 @@ fn mutations() -> ExitCode {
     add("log_query", log_query::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
+    add("computer_fast", computer_fast::names());
     add("mcp_events", mcp_events::names());
     add("board_shards", ShardsMutation::names());
     add("hand_router", HandRouterMutation::names());
@@ -1437,7 +1475,10 @@ fn mutations() -> ExitCode {
     add("scope", ScopeMutation::names());
     add("pg_pool", PgPoolMutation::names());
     add("audit_parity", AuditParityMutation::names());
-    add("cross_provider_parity", CrossProviderParityMutation::names());
+    add(
+        "cross_provider_parity",
+        CrossProviderParityMutation::names(),
+    );
     add("pi_parity", PiParityMutation::names());
     add("wire_parity", WireParityMutation::names());
     add("harness_bisect", HarnessBisectMutation::names());
@@ -1504,6 +1545,7 @@ struct Totals {
     log_query_totals: LogQueryStats,
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
+    computer_fast_totals: ComputerFastStats,
     mcp_events_totals: McpEventsStats,
     shards_totals: ShardsStats,
     hand_router_totals: HandRouterStats,
@@ -1535,6 +1577,8 @@ struct Totals {
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
+    cold_resume_wire_totals: ColdResumeWireStats,
+    prompt_cache_totals: PromptCacheStats,
     wire_parity_totals: WireParityStats,
     harness_bisect_totals: HarnessBisectStats,
     formats_totals: FormatsStats,
@@ -1576,6 +1620,7 @@ impl Totals {
         self.log_query_totals.add(&other.log_query_totals);
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
+        self.computer_fast_totals.add(&other.computer_fast_totals);
         self.mcp_events_totals.add(&other.mcp_events_totals);
         self.shards_totals.add(&other.shards_totals);
         self.hand_router_totals.add(&other.hand_router_totals);
@@ -1611,6 +1656,9 @@ impl Totals {
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
         self.pi_parity_totals.add(&other.pi_parity_totals);
+        self.cold_resume_wire_totals
+            .add(&other.cold_resume_wire_totals);
+        self.prompt_cache_totals.merge(&other.prompt_cache_totals);
         self.wire_parity_totals.add(&other.wire_parity_totals);
         self.harness_bisect_totals.add(&other.harness_bisect_totals);
         self.formats_totals.add(&other.formats_totals);
@@ -1785,6 +1833,13 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.secrets_totals,
+        ),
+        Scenario::ComputerFast => computer_fast::judge(
+            seed,
+            args.computer_fast,
+            args.twice,
+            args.options.verbose,
+            &mut totals.computer_fast_totals,
         ),
         Scenario::McpEvents => mcp_events::judge(
             seed,
@@ -1995,6 +2050,20 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.pi_parity_totals,
+        ),
+        Scenario::ColdResumeWire => cold_resume_wire::judge(
+            seed,
+            args.cold_resume_wire,
+            args.twice,
+            args.options.verbose,
+            &mut totals.cold_resume_wire_totals,
+        ),
+        Scenario::PromptCache => prompt_cache::judge(
+            seed,
+            args.prompt_cache,
+            args.twice,
+            args.options.verbose,
+            &mut totals.prompt_cache_totals,
         ),
         Scenario::WireParity => wire_parity::judge(
             seed,
@@ -2250,6 +2319,8 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::LogQuery && args.log_query != LogQueryMutation::None)
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
+        || (args.scenario == Scenario::ComputerFast
+            && args.computer_fast != ComputerFastMutation::None)
         || (args.scenario == Scenario::McpEvents && args.mcp_events != McpEventsSimMutation::None)
         || (args.scenario == Scenario::BoardShards && args.board_shards != ShardsMutation::None)
         || (args.scenario == Scenario::HandRouter && args.hand_router != HandRouterMutation::None)
@@ -2288,10 +2359,15 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::WriteSet && args.write_set.experiment())
         || (args.scenario == Scenario::Scope && args.scope != ScopeMutation::NONE)
         || (args.scenario == Scenario::PgPool && args.pg_pool != PgPoolMutation::None)
-        || (args.scenario == Scenario::AuditParity && args.audit_parity != AuditParityMutation::None)
+        || (args.scenario == Scenario::AuditParity
+            && args.audit_parity != AuditParityMutation::None)
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
         || (args.scenario == Scenario::PiParity && args.pi_parity != PiParityMutation::None)
+        || (args.scenario == Scenario::ColdResumeWire
+            && args.cold_resume_wire != ColdResumeWireMutation::None)
+        || (args.scenario == Scenario::PromptCache
+            && args.prompt_cache != PromptCacheMutation::None)
         || (args.scenario == Scenario::WireParity && args.wire_parity != WireParityMutation::None)
         || (args.scenario == Scenario::HarnessBisect
             && args.harness_bisect != HarnessBisectMutation::None)
@@ -2372,6 +2448,7 @@ fn main() -> ExitCode {
         log_query_totals,
         plog_totals,
         secrets_totals,
+        computer_fast_totals,
         mcp_events_totals,
         shards_totals,
         hand_router_totals,
@@ -2403,6 +2480,8 @@ fn main() -> ExitCode {
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
+        cold_resume_wire_totals,
+        prompt_cache_totals,
         wire_parity_totals,
         harness_bisect_totals,
         formats_totals,
@@ -2546,6 +2625,16 @@ fn main() -> ExitCode {
             args.twice,
             args.secrets,
             &secrets_totals,
+        );
+    }
+    if args.scenario == Scenario::ComputerFast {
+        return computer_fast::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.computer_fast,
+            &computer_fast_totals,
         );
     }
     if args.scenario == Scenario::McpEvents {
@@ -2886,6 +2975,26 @@ fn main() -> ExitCode {
             args.twice,
             args.pi_parity,
             &pi_parity_totals,
+        );
+    }
+    if args.scenario == Scenario::ColdResumeWire {
+        return cold_resume_wire::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.cold_resume_wire,
+            &cold_resume_wire_totals,
+        );
+    }
+    if args.scenario == Scenario::PromptCache {
+        return prompt_cache::report(
+            &args.seeds,
+            passed,
+            failed,
+            args.twice,
+            args.prompt_cache,
+            &prompt_cache_totals,
         );
     }
     if args.scenario == Scenario::WireParity {

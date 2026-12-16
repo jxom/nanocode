@@ -1,6 +1,7 @@
 mod cancel;
 mod clearing;
 mod close;
+mod compact_overflow;
 mod compact_resume;
 mod defaults;
 mod delegation;
@@ -9,6 +10,7 @@ mod notices;
 mod output;
 mod placement;
 mod prefix;
+mod priority;
 mod retry;
 mod steers;
 mod streak;
@@ -104,6 +106,8 @@ pub enum AntigravityMutation {
     RunSteeredMissing,
     EnvironmentDropped,
     CostDropped,
+    PriorityOmitted,
+    TranscriptRewritten,
     ToolSteerWaits,
     ModelSteerWaits,
     SteerBoundaryRaces,
@@ -119,15 +123,18 @@ pub enum AntigravityMutation {
     SessionPathsBeforeInstructions,
     ClearingSkipped,
     CompactionAdvancesOnResume,
+    OverflowCompactionSkipped,
+    CompactionOverflowNotRecovered,
     CodeModeReminded,
     CancelAdmissionSkipsAttempt,
     RetryHintKept,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
+    RoutedSessionIdDropped,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 56] = [
+    const ALL: [Self; 61] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -164,6 +171,8 @@ impl AntigravityMutation {
         Self::RunSteeredMissing,
         Self::EnvironmentDropped,
         Self::CostDropped,
+        Self::PriorityOmitted,
+        Self::TranscriptRewritten,
         Self::ToolSteerWaits,
         Self::ModelSteerWaits,
         Self::SteerBoundaryRaces,
@@ -179,11 +188,14 @@ impl AntigravityMutation {
         Self::SessionPathsBeforeInstructions,
         Self::ClearingSkipped,
         Self::CompactionAdvancesOnResume,
+        Self::OverflowCompactionSkipped,
+        Self::CompactionOverflowNotRecovered,
         Self::CodeModeReminded,
         Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
+        Self::RoutedSessionIdDropped,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -230,6 +242,8 @@ impl AntigravityMutation {
             Self::RunSteeredMissing => "antigravity_run_steered_missing",
             Self::EnvironmentDropped => "antigravity_environment_dropped",
             Self::CostDropped => "antigravity_cost_dropped",
+            Self::PriorityOmitted => "antigravity_priority_omitted",
+            Self::TranscriptRewritten => "antigravity_transcript_rewritten",
             Self::ToolSteerWaits => "antigravity_tool_steer_waits",
             Self::ModelSteerWaits => "antigravity_model_steer_waits",
             Self::SteerBoundaryRaces => "antigravity_steer_boundary_races",
@@ -245,11 +259,14 @@ impl AntigravityMutation {
             Self::SessionPathsBeforeInstructions => "antigravity_session_paths_before_instructions",
             Self::ClearingSkipped => "antigravity_clearing_skipped",
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
+            Self::OverflowCompactionSkipped => "antigravity_overflow_compaction_skipped",
+            Self::CompactionOverflowNotRecovered => "antigravity_compaction_overflow_not_recovered",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
+            Self::RoutedSessionIdDropped => "antigravity_routed_session_id_dropped",
         }
     }
 
@@ -279,6 +296,8 @@ impl AntigravityMutation {
             Self::SteerBoundaryPerProcess => Production::SteerBoundaryPerProcess,
             Self::RunSteeredMissing => Production::RunSteeredMissing,
             Self::CostDropped => Production::CostDropped,
+            Self::PriorityOmitted => Production::PriorityOmitted,
+            Self::TranscriptRewritten => Production::TranscriptRewritten,
             Self::ToolSteerWaits => Production::ToolSteerWaits,
             Self::ModelSteerWaits => Production::ModelSteerWaits,
             Self::SteerBoundaryRaces => Production::SteerBoundaryRaces,
@@ -292,9 +311,12 @@ impl AntigravityMutation {
             Self::SessionPathsBeforeInstructions => Production::SessionPathsBeforeInstructions,
             Self::ClearingSkipped => Production::ClearingSkipped,
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
+            Self::OverflowCompactionSkipped => Production::OverflowCompactionSkipped,
+            Self::CompactionOverflowNotRecovered => Production::CompactionOverflowNotRecovered,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
-            Self::NeonAliasUnresolved
+            Self::RoutedSessionIdDropped
+            | Self::NeonAliasUnresolved
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
@@ -311,6 +333,13 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
             | Self::RecoverSkipped => Production::None,
+        }
+    }
+
+    const fn router(self) -> nanocode::router_sim::Mutation {
+        match self {
+            Self::RoutedSessionIdDropped => nanocode::router_sim::Mutation::RoutedSessionIdDropped,
+            _ => nanocode::router_sim::Mutation::None,
         }
     }
 
@@ -381,6 +410,8 @@ impl AntigravityMutation {
             | Self::RunSteeredMissing
             | Self::EnvironmentDropped
             | Self::CostDropped
+            | Self::PriorityOmitted
+            | Self::TranscriptRewritten
             | Self::ToolSteerWaits
             | Self::ModelSteerWaits
             | Self::SteerBoundaryRaces
@@ -396,11 +427,14 @@ impl AntigravityMutation {
             | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped
             | Self::CompactionAdvancesOnResume
+            | Self::OverflowCompactionSkipped
+            | Self::CompactionOverflowNotRecovered
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
-            | Self::NeonAliasUnresolved => Types::None,
+            | Self::NeonAliasUnresolved
+            | Self::RoutedSessionIdDropped => Types::None,
         }
     }
 
@@ -1397,6 +1431,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(mutation.types_core());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode::router_sim::mutate(mutation.router());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1404,6 +1439,25 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     };
     let mut digest = FNV_OFFSET;
     let mut wrong = Vec::new();
+    let mut transcript = Rng::derive(seed, "transcript");
+    let prefix = "x".repeat(transcript.range(1, 204_801) as usize);
+    for (old, new) in [
+        ("", "more"),
+        ("", ""),
+        ("partial", "recovered"),
+        ("extra", ""),
+    ] {
+        let old = format!("{prefix}{old}");
+        let new = format!("{prefix}{new}");
+        let offset =
+            nanocode_backend_antigravity::sim::transcript_prefix(old.as_bytes(), new.as_bytes());
+        if !matches!(offset, Ok(n) if n == prefix.len()) {
+            wrong.push(format!(
+                "transcript prefix was {offset:?}, expected {}",
+                prefix.len()
+            ));
+        }
+    }
     let stores = vec![Store::Kv, Store::GateLog];
     for store in stores {
         for crash in [false, true] {
@@ -1430,8 +1484,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
         }
     }
     let (calls, errors) = delegation::simulate(seed);
-    stats.cases += 1;
-    stats.epochs += 1;
+    stats.cases += 2;
+    stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
@@ -1442,8 +1496,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = workspace::simulate(seed);
-    stats.cases += 1;
-    stats.epochs += 1;
+    stats.cases += 3;
+    stats.epochs += 3;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
@@ -1504,7 +1558,14 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, errors) = compact_overflow::simulate(seed);
+    stats.cases += 3;
+    stats.epochs += 3;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     wrong.extend(check_levels(seed, &mut stats, &mut digest));
+    wrong.extend(priority::simulate(seed, &mut stats, &mut digest));
     let (polls, errors) = output::simulate(seed, &mut digest);
     stats.output_polls += polls;
     wrong.extend(errors);

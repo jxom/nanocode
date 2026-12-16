@@ -3,7 +3,7 @@ use crate::profile::Profile;
 use crate::request::{Ids, Prefix};
 use nanocode_agent_core::{
     Agent, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage, ModelSelection,
-    ModelTransport, NanocodeError, Persistence, Result, SessionCheckpoint, SideAnswer,
+    ModelTransport, NanocodeError, Persistence, Result, ServiceTier, SessionCheckpoint, SideAnswer,
     SpawnOptions, SteerReceiptStatus, Thinking,
     backend::{
         BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
@@ -12,7 +12,7 @@ use nanocode_agent_core::{
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
     input::{Prompt, PromptInput},
 };
-use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part};
+use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part, Route};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
 use nanocode_sync::{Atom, Signal, watch};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,8 @@ pub struct Config {
     pub steer_preempts_model: bool,
     pub tool_result_clearing: Option<(u32, u64)>,
     pub images: nanocode_tool_host::image::ImageHistory,
+    pub pinned_template: crate::fold::PinnedTemplate,
+    pub pending_system_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -57,6 +59,8 @@ pub(crate) struct Usage {
     pub(crate) output: u64,
     pub(crate) reasoning: u64,
     pub(crate) total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) priority: Option<nanocode_agent_core::GeminiTokens>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -131,12 +135,14 @@ pub(crate) struct Inner {
     pub(crate) settled: Atom<State>,
     pub(crate) profile: Atom<Profile>,
     pub(crate) thinking: Atom<Thinking>,
+    fast_mode: AtomicBool,
     pub(crate) turns: Atom<BTreeMap<u64, Arc<Turn>>>,
     pub(crate) jobs: nanocode_sync::mpsc::UnboundedSender<Job>,
     pub(crate) steer_jobs: nanocode_sync::mpsc::UnboundedSender<Job>,
     pub(crate) life: AtomicU8,
     pub(crate) noticed: AtomicBool,
     pub(crate) notices: Atom<Vec<String>>,
+    pub(crate) pending_system_notice: Atom<Option<String>>,
     pub(crate) initialized: AtomicBool,
     pub(crate) pages: nanocode_sync::Slot<crate::pages::Pages>,
     pub(crate) auto_compact: Atom<Option<u64>>,
@@ -302,6 +308,31 @@ impl Inner {
         *self.thinking.get()
     }
 
+    pub(crate) fn fast_mode(&self) -> bool {
+        self.fast_mode.load(Ordering::Acquire)
+    }
+
+    const fn priority_route(&self) -> bool {
+        matches!(
+            self.config.client.endpoint().route,
+            Route::GeminiApi | Route::Gateway
+        )
+    }
+
+    pub(crate) fn set_fast_mode(&self, enabled: bool) -> Result<()> {
+        self.config
+            .model
+            .capabilities(ModelTransport::Native)
+            .check_fast_mode(enabled)?;
+        if enabled && !self.priority_route() {
+            return Err(NanocodeError::InvalidRequest(
+                "Gemini priority requires the Gemini API or a compatible gateway".into(),
+            ));
+        }
+        self.fast_mode.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
     pub(crate) fn set_thinking(&self, thinking: Thinking) {
         self.thinking.set(thinking);
         self.profile.set(
@@ -320,7 +351,7 @@ impl Inner {
     }
 
     pub(crate) fn head(&self, state: &State) -> serde_json::Map<String, Value> {
-        let Value::Object(head) = json!({
+        let Value::Object(mut head) = json!({
             "format": crate::durability::FORMAT,
             "provider": crate::harness::FAMILY,
             "model": self.config.model,
@@ -339,6 +370,9 @@ impl Inner {
         }) else {
             unreachable!("a JSON object literal is an object");
         };
+        if self.fast_mode() {
+            head.insert("fast_mode".to_owned(), Value::Bool(true));
+        }
         head
     }
 
@@ -424,6 +458,7 @@ impl Inner {
             true,
             self.payload(state),
         )
+        .with_service_tier(Some(ServiceTier::from_fast_mode(self.fast_mode())))
     }
 
     pub(crate) fn checkpoint(&self) -> SessionCheckpoint {
@@ -451,6 +486,7 @@ impl Driver {
         });
         let profile = config.profile.clone();
         let thinking = config.thinking;
+        let pending_system_notice = config.pending_system_notice.clone();
         let fresh = State {
             transcript: config.logs.is_some().then(Vec::new),
             ..State::default()
@@ -462,10 +498,12 @@ impl Driver {
                 settled: Atom::new(fresh),
                 profile: Atom::new(profile),
                 thinking: Atom::new(thinking),
+                fast_mode: AtomicBool::new(false),
                 turns: Atom::default(),
                 jobs,
                 steer_jobs,
                 life: AtomicU8::new(OPEN),
+                pending_system_notice: Atom::new(pending_system_notice),
                 noticed: AtomicBool::new(false),
                 notices: Atom::default(),
                 initialized: AtomicBool::new(false),
@@ -567,6 +605,9 @@ impl LifecycleBackend for Driver {
         capabilities.spawn = true;
         capabilities.developer_messages = true;
         capabilities.thinking = nanocode_agent_core::Mutability::BetweenTurns;
+        if self.inner.config.model.supports_fast_mode() && self.inner.priority_route() {
+            capabilities.service_tier = nanocode_agent_core::Mutability::BetweenTurns;
+        }
         capabilities
     }
 
@@ -743,11 +784,7 @@ impl LifecycleBackend for Driver {
             if inner.life() != OPEN {
                 return Err(NanocodeError::AgentStopped);
             }
-            inner
-                .config
-                .model
-                .capabilities(ModelTransport::Native)
-                .check_fast_mode(enabled)
+            inner.set_fast_mode(enabled)
         })
     }
 

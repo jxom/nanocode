@@ -5,7 +5,7 @@ use crate::prompts;
 use crate::request::Request;
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
-    Result, SideAnswer, TurnResult, TurnUsage, estimate_gemini_cost,
+    Result, SideAnswer, TurnResult, TurnUsage,
     events::{AgentEventKind, AgentEventPublisher},
     input::{Prompt, PromptMessageRole},
 };
@@ -21,6 +21,50 @@ use nanocode_tool_host::ToolContext;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+pub(crate) fn transcript_prefix(
+    mut old: impl std::io::BufRead,
+    body: &[u8],
+) -> std::io::Result<usize> {
+    if crate::sim::mutated(crate::sim::Mutation::TranscriptRewritten) {
+        return Ok(0);
+    }
+    let mut matched = 0;
+    while matched < body.len() {
+        let block = old.fill_buf()?;
+        let same = block
+            .iter()
+            .zip(&body[matched..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        matched += same;
+        if same < block.len() || same == 0 {
+            break;
+        }
+        old.consume(same);
+    }
+    Ok(matched)
+}
+
+fn sync_transcript(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
+    use std::io::{BufReader, Seek as _, SeekFrom, Write as _};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let previous = file.metadata()?.len();
+    let offset = transcript_prefix(BufReader::new(&mut file), body)?;
+    if offset < body.len() {
+        file.seek(SeekFrom::Start(offset as u64))?;
+        file.write_all(&body[offset..])?;
+    }
+    if previous > body.len() as u64 {
+        file.set_len(body.len() as u64)?;
+    }
+    Ok(())
+}
 
 const MODEL_STEP: &str = "model_call";
 pub(crate) const MOVED: &str = "The session moved to another server while this call ran, so its outcome is unknown. Check what it changed before you run it again.";
@@ -143,6 +187,7 @@ impl ModelStream<'_> {
 pub(crate) struct ModelFailure {
     message: String,
     retryable: bool,
+    overflow: bool,
 }
 
 impl std::fmt::Display for ModelFailure {
@@ -167,26 +212,57 @@ fn model_error(error: &ClientError) -> NanocodeError {
     if matches!(error, ClientError::Interrupted(_)) {
         return NanocodeError::TurnStopped;
     }
+    let overflow = error.is_context_overflow();
+    let retryable = error.retryable();
+    assert!(!(overflow && retryable));
+    assert!(!matches!(error, ClientError::Interrupted(_)));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
-        retryable: error.retryable(),
+        retryable,
+        overflow,
     })))
 }
 
+fn is_context_overflow(error: &NanocodeError) -> bool {
+    let NanocodeError::Response(backend) = error else {
+        return false;
+    };
+    let overflow = backend
+        .0
+        .as_any()
+        .downcast_ref::<ModelFailure>()
+        .is_some_and(|failure| failure.overflow);
+    assert!(!overflow || !backend.0.retryable());
+    assert!(matches!(error, NanocodeError::Response(_)));
+    overflow
+}
+
 pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
+    let echo_raw_thoughts = crate::sim::mutated(crate::sim::Mutation::RawThoughtsEchoed);
+    let has_signed_non_call = parts.iter().any(|part| {
+        !part.is_thought() && part.function_call.is_none() && part.thought_signature.is_some()
+    });
     let mut carry = None;
+    let mut first_non_thought = true;
     let mut first_call = true;
     let mut out = Vec::with_capacity(parts.len());
     for mut part in parts {
         if part.is_thought() {
-            if part.thought_signature.is_some() {
+            let had_signature = part.thought_signature.is_some();
+            if had_signature {
                 carry = part.thought_signature.take();
             }
-            out.push(part);
+            if echo_raw_thoughts || had_signature || has_signed_non_call {
+                out.push(part);
+            }
             continue;
         }
-        if part.thought_signature.is_none() {
-            part.thought_signature = carry.take();
+        if first_non_thought {
+            let carried = carry.take();
+            if part.thought_signature.is_none() {
+                part.thought_signature = carried;
+            }
+            first_non_thought = false;
         }
         if part.function_call.is_some() {
             if first_call && skip && part.thought_signature.is_none() {
@@ -275,18 +351,33 @@ pub(crate) fn effort(profile: &Profile) -> String {
     }
 }
 
+impl crate::driver::Usage {
+    fn add(&mut self, usage: nanocode_backend_antigravity_client::Usage, priority: bool) {
+        let output = usage.candidates_token_count + usage.thoughts_token_count;
+        self.input += usage.prompt_token_count;
+        self.cached += usage.cached_content_token_count;
+        self.output += output;
+        self.reasoning += usage.thoughts_token_count;
+        self.total += usage.total_token_count;
+        if priority {
+            let tokens = self.priority.get_or_insert_default();
+            tokens.input_tokens += usage.prompt_token_count;
+            tokens.cached_input_tokens += usage.cached_content_token_count;
+            tokens.output_tokens += output;
+        }
+    }
+}
+
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.input > 0 || usage.output > 0 || usage.total > 0;
     let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
         .then(|| {
-            estimate_gemini_cost(
-                model,
-                GeminiTokens {
-                    input_tokens: usage.input,
-                    cached_input_tokens: usage.cached,
-                    output_tokens: usage.output,
-                },
-            )
+            GeminiTokens {
+                input_tokens: usage.input,
+                cached_input_tokens: usage.cached,
+                output_tokens: usage.output,
+            }
+            .estimate_with_priority(model, usage.priority.unwrap_or_default())
         })
         .flatten();
     let cost_status = match (has_usage, estimated_cost.is_some()) {
@@ -314,18 +405,19 @@ enum Phase {
 
 enum Replayed {
     None,
-    Reply(Reply),
+    Reply(Reply, bool),
     Preempted,
 }
 
-pub(crate) struct ModelTiming {
+pub(crate) struct CallMetadata {
+    priority: bool,
     pub duration_ns: u64,
     pub time_to_first_event_ns: Option<u64>,
     pub time_to_first_output_ns: Option<u64>,
 }
 
 pub(crate) enum RequestOutcome {
-    Reply(Reply, ModelTiming),
+    Reply(Reply, CallMetadata),
     Preempted,
 }
 
@@ -401,6 +493,19 @@ impl Inner {
         self.origin(context)
     }
 
+    fn rendered_contents(&self, state: &State) -> Arc<Vec<Content>> {
+        let profile = self.profile.get();
+        let contents = match profile.gemini {
+            true => {
+                crate::clearing::clear_contents(&state.contents, self.config.tool_result_clearing)
+            }
+            false => Arc::clone(&state.contents),
+        };
+        assert!(contents.len() == state.contents.len());
+        assert!(profile.gemini || Arc::ptr_eq(&contents, &state.contents));
+        contents
+    }
+
     pub(crate) async fn request(
         &self,
         state: &State,
@@ -411,12 +516,37 @@ impl Inner {
         events: &AgentEventPublisher,
         preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>,
     ) -> Result<RequestOutcome> {
+        let contents = self.rendered_contents(state);
+        self.request_contents(
+            contents,
+            state,
+            kind,
+            max_output_tokens,
+            call,
+            output,
+            events,
+            preempt,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared wire call helper for reply, side question, and compaction retries"
+    )]
+    async fn request_contents(
+        &self,
+        contents: Arc<Vec<Content>>,
+        state: &State,
+        kind: RequestKind<'_>,
+        max_output_tokens: u32,
+        call: u64,
+        output: Output,
+        events: &AgentEventPublisher,
+        preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>,
+    ) -> Result<RequestOutcome> {
         let config = &self.config;
         let profile = self.profile.get();
-        let contents = match profile.gemini {
-            true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
-            false => Arc::clone(&state.contents),
-        };
         let contents = crate::images::inline_contents(&config.images, contents).await?;
         let extra = match kind {
             RequestKind::Reply { .. } => None,
@@ -440,7 +570,8 @@ impl Inner {
             call,
             max_output_tokens,
             execution: state.last_execution.as_deref(),
-            labels: !config.client.endpoint().route.is_vertex(),
+            labels: crate::request::LabelsMode::for_route(&config.client.endpoint().route),
+            fast_mode: self.fast_mode(),
         };
         let body = request.body();
         let facts = request.facts();
@@ -484,7 +615,7 @@ impl Inner {
                 );
                 return Ok(RequestOutcome::Preempted);
             }
-            reply = config.client.stream_contents_events(
+            reply = config.client.stream_contents_with_tier(
                 &profile.model,
                 body,
                 &facts,
@@ -492,7 +623,7 @@ impl Inner {
             ) => reply,
         };
         drop(on_event);
-        let (reply, attempt) = match reply {
+        let (reply, attempt, served_priority) = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 emit(
@@ -509,6 +640,9 @@ impl Inner {
                 return Err(model_error(&error));
             }
         };
+        let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
+            .served(served_priority.map(nanocode_agent_core::ServiceTier::from_fast_mode))
+            != nanocode_agent_core::ServiceTier::Standard;
         let usage = reply.usage;
         let output_tokens = usage.candidates_token_count + usage.thoughts_token_count;
         let duration_ns = elapsed_ns(started);
@@ -545,6 +679,12 @@ impl Inner {
             },
         });
         if let Some(object) = completed.as_object_mut() {
+            if request.fast_mode || priority {
+                object.insert(
+                    "service_tier".to_owned(),
+                    json!(if priority { "priority" } else { "standard" }),
+                );
+            }
             if !crate::sim::mutated(crate::sim::Mutation::TimingDropped) {
                 object.insert(
                     "timing".to_owned(),
@@ -559,7 +699,8 @@ impl Inner {
         self.log_usage(call, &profile.model, usage);
         Ok(RequestOutcome::Reply(
             reply,
-            ModelTiming {
+            CallMetadata {
+                priority,
                 duration_ns,
                 time_to_first_event_ns: stream.first_event,
                 time_to_first_output_ns: stream.first_output,
@@ -591,11 +732,11 @@ impl Inner {
         }
     }
 
-    fn write_transcript(&self, state: &State) {
+    async fn write_transcript(&self, state: &State) {
         let Some(logs) = &self.config.logs else {
             return;
         };
-        let _ = std::fs::create_dir_all(logs);
+        let logs = logs.clone();
         let mut full = String::new();
         let mut compact = String::new();
         for (index, content) in state.transcript.iter().flatten().enumerate() {
@@ -643,8 +784,82 @@ impl Inner {
             compact.push_str(&value.to_string());
             compact.push('\n');
         }
-        let _ = std::fs::write(logs.join("transcript_full.jsonl"), full);
-        let _ = std::fs::write(logs.join("transcript.jsonl"), compact);
+        let save = move || {
+            std::fs::create_dir_all(&logs)?;
+            let first = sync_transcript(&logs.join("transcript_full.jsonl"), full.as_bytes());
+            let second = sync_transcript(&logs.join("transcript.jsonl"), compact.as_bytes());
+            first.and(second)
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let result = nanocode_platform::spawn_blocking(save)
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r);
+        #[cfg(target_family = "wasm")]
+        let result = save();
+        if let Err(error) = result {
+            nanocode_trace::warn!(%error, "could not save the transcript");
+        }
+    }
+
+    async fn compact_reply(
+        &self,
+        state: &State,
+        extra: &Content,
+        events: &AgentEventPublisher,
+    ) -> Result<(Reply, u64)> {
+        let output_tokens = self.profile.get().compaction_output_tokens;
+        let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
+            true => Output::Published,
+            false => Output::Withheld,
+        };
+        let mut contents = self.rendered_contents(state);
+        let mut call = state.calls;
+        let mut cleared_all = false;
+        loop {
+            let reply = self
+                .request_contents(
+                    Arc::clone(&contents),
+                    state,
+                    RequestKind::Extra(extra),
+                    output_tokens,
+                    call,
+                    output,
+                    events,
+                    None,
+                )
+                .await;
+            match reply {
+                Ok(RequestOutcome::Reply(reply, _)) => {
+                    assert!(call >= state.calls);
+                    assert!(call < u64::MAX || state.calls == u64::MAX);
+                    return Ok((reply, call.saturating_add(1)));
+                }
+                Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
+                Err(error)
+                    if is_context_overflow(&error)
+                        && !crate::sim::mutated(
+                            crate::sim::Mutation::CompactionOverflowNotRecovered,
+                        ) =>
+                {
+                    if !cleared_all {
+                        cleared_all = true;
+                        if let Some(cleared) = crate::clearing::clear_all_responses(&contents) {
+                            contents = cleared;
+                            call = call.saturating_add(1);
+                            continue;
+                        }
+                    }
+                    if let Some(shorter) = crate::clearing::shrink_for_compaction(&contents) {
+                        contents = shorter;
+                        call = call.saturating_add(1);
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(crate) async fn compact(
@@ -653,27 +868,11 @@ impl Inner {
         events: &AgentEventPublisher,
     ) -> Result<()> {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
-        self.write_transcript(state);
+        self.write_transcript(state).await;
         let extra = Content::user(vec![Part::text(prompts::COMPACTION)]);
-        let output_tokens = self.profile.get().compaction_output_tokens;
-        let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
-            true => Output::Published,
-            false => Output::Withheld,
-        };
-        let reply = self
-            .request(
-                state,
-                RequestKind::Extra(&extra),
-                output_tokens,
-                state.calls,
-                output,
-                events,
-                None,
-            )
-            .await;
-        let reply = match reply {
-            Ok(RequestOutcome::Reply(reply, _timing)) => reply,
-            Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
+        let (reply, next_calls) = match self.compact_reply(state, &extra, events).await {
+            Ok(outcome) => outcome,
+            Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
             Err(error) => {
                 emit(
                     events,
@@ -691,7 +890,7 @@ impl Inner {
             );
             return Err(error);
         }
-        state.calls = state.calls.saturating_add(1);
+        state.calls = next_calls;
         let has_tool_call = reply.parts.iter().any(|part| part.function_call.is_some());
         let summary = visible(&reply.parts);
         if has_tool_call || summary.trim().is_empty() {
@@ -815,7 +1014,6 @@ impl Inner {
         name: &str,
         key: &'static str,
         body: String,
-        created: std::time::SystemTime,
     ) -> (&'static str, String, bool) {
         let nano = &self.config.nano;
         if nano.is_code_mode(name) || nano.is_builtin(name) {
@@ -828,9 +1026,8 @@ impl Inner {
                 false,
             ),
             _ => {
-                let full = with_header(created, Self::now(), &body);
-                let truncated = full.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
-                ("output", truncate(&full, None), truncated)
+                let truncated = body.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
+                ("output", truncate(&body, None), truncated)
             }
         }
     }
@@ -929,6 +1126,9 @@ impl Inner {
             settings.as_deref(),
         ))];
         parts.extend(attachments);
+        if let Some(notice) = self.pending_system_notice.update(Option::take) {
+            parts.push(Part::text(system_message(&notice)));
+        }
         state.push(Content::user(parts));
         state.progress = Progress {
             instruction_revision: prompt.instruction_revision(),
@@ -970,7 +1170,7 @@ impl Inner {
         }
         self.finish_execution(&mut state);
         self.save(&state);
-        self.write_transcript(&state);
+        self.write_transcript(&state).await;
         let model = self.profile.get().model.clone();
         Ok(TurnResult {
             request_id: Some(id.to_owned()),
@@ -981,8 +1181,20 @@ impl Inner {
         })
     }
 
+    async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
+        self.compact(state, &turn.events).await?;
+        self.fact_compacted(&turn.id, state, true).await?;
+        assert!(state.prompt_tokens == 0);
+        assert!(state.contents.len() == 1);
+        if advance || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume) {
+            self.persist(state).await?;
+        } else {
+            self.save(state);
+        }
+        Ok(())
+    }
+
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
-        let events = &turn.events;
         let mut resumed = recovering;
         let subagent = self.config.lineage.origin == nanocode_agent_core::Origin::Subagent;
         let releases = self.config.host_reinvokes_root && !subagent;
@@ -1001,17 +1213,22 @@ impl Inner {
             resumed = false;
             if !answered {
                 if state.prompt_tokens >= self.compaction_limit() {
-                    self.compact(state, events).await?;
-                    self.fact_compacted(&turn.id, state, true).await?;
-                    if advance
-                        || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume)
-                    {
-                        self.persist(state).await?;
-                    } else {
-                        self.save(state);
-                    }
+                    self.run_compaction(state, turn, advance).await?;
                 }
-                let outcome = self.reply(state, turn, advance).await?;
+                let outcome = match self.reply(state, turn, advance).await {
+                    Ok(outcome) => outcome,
+                    Err(error)
+                        if is_context_overflow(&error)
+                            && !state.contents.is_empty()
+                            && !crate::sim::mutated(
+                                crate::sim::Mutation::OverflowCompactionSkipped,
+                            ) =>
+                    {
+                        self.run_compaction(state, turn, false).await?;
+                        self.reply(state, turn, false).await?
+                    }
+                    Err(error) => return Err(error),
+                };
                 if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }
@@ -1096,11 +1313,18 @@ impl Inner {
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         let usage = serde_json::from_value(output["usage"].clone())
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        Ok(Replayed::Reply(Reply {
-            parts,
-            usage,
-            ..Reply::default()
-        }))
+        let priority = output
+            .get("priority")
+            .and_then(Value::as_bool)
+            .unwrap_or_default();
+        Ok(Replayed::Reply(
+            Reply {
+                parts,
+                usage,
+                ..Reply::default()
+            },
+            priority,
+        ))
     }
 
     async fn finish_model(&self, state: &State, step: &str, output: &Value) -> Result<()> {
@@ -1158,13 +1382,13 @@ impl Inner {
             self.sync_facts(&turn.id, &state.contents).await?;
             self.pin_facts().await?;
         }
-        let (reply, model_timing) = match replayed {
+        let (reply, priority, metadata) = match replayed {
             Replayed::Preempted => {
                 state.calls += 1;
                 state.progress.calls = index;
                 return Ok(ReplyOutcome::Preempted);
             }
-            Replayed::Reply(reply) => (reply, None),
+            Replayed::Reply(reply, priority) => (reply, priority, None),
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
                 let mut preempt = (self.config.steer_preempts_model
@@ -1188,7 +1412,7 @@ impl Inner {
                     )
                     .await?
                 {
-                    RequestOutcome::Reply(reply, timing) => (reply, Some(timing)),
+                    RequestOutcome::Reply(reply, meta) => (reply, meta.priority, Some(meta)),
                     RequestOutcome::Preempted => {
                         state.calls += 1;
                         state.progress.calls = index;
@@ -1202,12 +1426,7 @@ impl Inner {
         state.calls += 1;
         state.progress.calls = index;
         let output_tokens = reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
-        let usage = &mut state.progress.usage;
-        usage.input += reply.usage.prompt_token_count;
-        usage.cached += reply.usage.cached_content_token_count;
-        usage.output += reply.usage.candidates_token_count + reply.usage.thoughts_token_count;
-        usage.reasoning += reply.usage.thoughts_token_count;
-        usage.total += reply.usage.total_token_count;
+        state.progress.usage.add(reply.usage, priority);
         state.prompt_tokens = reply.usage.prompt_token_count;
         state.step += 1;
         let parts = normalize(reply.parts, self.profile.get().skip_signature);
@@ -1229,7 +1448,25 @@ impl Inner {
         }
         if !recorded {
             let ids = crate::record::call_ids(&turn.id, call_index, &parts);
+            let call_cost = if self.fast_mode() || priority {
+                let tokens = GeminiTokens {
+                    input_tokens: reply.usage.prompt_token_count,
+                    cached_input_tokens: reply.usage.cached_content_token_count,
+                    output_tokens,
+                };
+                let premium = if priority {
+                    tokens
+                } else {
+                    GeminiTokens::default()
+                };
+                tokens
+                    .estimate_with_priority(self.config.model.as_str(), premium)
+                    .map(|cost| cost.amount())
+            } else {
+                None
+            };
             let counters = crate::fold::Counters {
+                call_cost,
                 step: state.step,
                 calls: state.calls,
                 executions: state.executions,
@@ -1245,15 +1482,16 @@ impl Inner {
                 &parts,
                 &ids,
                 (counters, output_tokens),
-                model_timing.as_ref().map(|t| t.duration_ns),
-                model_timing.as_ref().and_then(|t| t.time_to_first_event_ns),
-                model_timing
-                    .as_ref()
-                    .and_then(|t| t.time_to_first_output_ns),
+                metadata.as_ref().map(|t| t.duration_ns),
+                metadata.as_ref().and_then(|t| t.time_to_first_event_ns),
+                metadata.as_ref().and_then(|t| t.time_to_first_output_ns),
             )
             .await?;
         }
-        let output = json!({"parts": parts, "usage": reply.usage});
+        let mut output = json!({"parts": parts, "usage": reply.usage});
+        if priority {
+            output["priority"] = Value::Bool(true);
+        }
         if !parts.is_empty() && (called || !message.trim().is_empty()) {
             state.push(Content::model(parts));
         }
@@ -1297,7 +1535,7 @@ impl Inner {
             let mut ran = match settled {
                 Some(settled) if settled.raw && self.facts_only() => {
                     let (key, body, truncated) =
-                        self.formatted(&call.name, settled.key, settled.body, Self::now());
+                        self.formatted(&call.name, settled.key, settled.body);
                     Ran {
                         key,
                         body,
@@ -1440,7 +1678,7 @@ impl Inner {
                 None,
             ))
             .await?;
-        let RequestOutcome::Reply(reply, _timing) = reply else {
+        let RequestOutcome::Reply(reply, meta) = reply else {
             return Err(NanocodeError::TurnCancelled);
         };
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
@@ -1459,19 +1697,9 @@ impl Inner {
             ));
         }
         let model = self.profile.get().model.clone();
-        Ok(SideAnswer::new(
-            text,
-            Some(reported(
-                &model,
-                crate::driver::Usage {
-                    input: reply.usage.prompt_token_count,
-                    cached: reply.usage.cached_content_token_count,
-                    output: reply.usage.candidates_token_count + reply.usage.thoughts_token_count,
-                    reasoning: reply.usage.thoughts_token_count,
-                    total: reply.usage.total_token_count,
-                },
-            )),
-        ))
+        let mut usage = crate::driver::Usage::default();
+        usage.add(reply.usage, meta.priority);
+        Ok(SideAnswer::new(text, Some(reported(&model, usage))))
     }
 }
 

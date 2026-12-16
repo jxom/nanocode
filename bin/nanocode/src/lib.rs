@@ -26,6 +26,7 @@ mod models;
 mod naming;
 mod opencode_console;
 mod opencode_go;
+mod openrouter;
 mod patch;
 mod prepare;
 mod python;
@@ -228,6 +229,57 @@ pub fn run_exec() -> ExitCode {
     start::<true>(ModelClients::default())
 }
 
+fn fast_command(cli: &Cli, clients: &ModelClients) -> Option<ExitCode> {
+    match &cli.command {
+        Some(Command::Default { words })
+            if words.is_empty()
+                && session_gateway(cli).is_none_or(|args| args.gateway.is_none())
+                && !custom_endpoint::may_list_models(clients) =>
+        {
+            let home = match host::home_dir(cli.session.home.as_deref()) {
+                Ok(home) => home,
+                Err(error) => {
+                    eprintln!("nanocode: failed to resolve the home directory: {error}");
+                    return Some(ExitCode::FAILURE);
+                }
+            };
+            match defaults::show_local(&home, clients) {
+                Ok(Some(report)) => {
+                    print!("{report}");
+                    Some(ExitCode::SUCCESS)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("nanocode: {error}");
+                    Some(ExitCode::FAILURE)
+                }
+            }
+        }
+        Some(Command::Sessions(args)) => {
+            let mut args = args.clone();
+            args.home = args.home.or_else(|| cli.session.home.clone());
+            let runtime = match nanocode_executor::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("nanocode: failed to start runtime: {error}");
+                    return Some(ExitCode::FAILURE);
+                }
+            };
+            Some(match runtime.block_on(interactive::list_sessions(args)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("nanocode: {error}");
+                    ExitCode::FAILURE
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
 fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if let Some(code) = version_requested() {
@@ -244,6 +296,9 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let entered = std::time::Instant::now();
     let cli = Cli::parse();
+    if let Some(code) = fast_command(&cli, &clients) {
+        return code;
+    }
     let shell = nanocode_psh::shell();
     #[cfg(target_os = "linux")]
     if (cli.session.prompt.is_some()
@@ -264,7 +319,10 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     let gateway = session_gateway(&cli);
     let requested = gateway.as_ref().is_some_and(|args| args.gateway.is_some());
-    let clients = match custom_endpoint::apply(clients, requested).and_then(opencode_go::apply) {
+    let clients = match custom_endpoint::apply(clients, requested)
+        .and_then(opencode_go::apply)
+        .and_then(openrouter::apply)
+    {
         Ok(clients) => clients,
         Err(error) => {
             eprintln!("nanocode: {error}");

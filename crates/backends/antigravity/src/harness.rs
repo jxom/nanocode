@@ -3,8 +3,8 @@ use nanocode_agent_config::{
     configuration::{AgentResult, RuntimeBackend, RuntimeRequest},
 };
 use nanocode_agent_core::{
-    BackendId, HarnessFamily, Lineage, ModelSelection, NanocodeError, Result, Thinking,
-    backend::BackendFuture,
+    BackendId, HarnessFamily, Lineage, ModelSelection, NanocodeError, Result, ServiceTier,
+    Thinking, backend::BackendFuture,
 };
 use nanocode_backend_antigravity_client::{Endpoint, GoogleConfig, RetryPolicy, Sender};
 use nanocode_durability::CheckpointFormat;
@@ -238,13 +238,15 @@ impl RuntimeBackend for AntigravityHarness {
 
 impl AntigravityHarness {
     async fn assemble(&self, request: RuntimeRequest) -> AgentResult {
-        self.assemble_child(request, None).await
+        self.assemble_child(request, None, None, false).await
     }
 
     pub(crate) async fn assemble_child(
         &self,
         request: RuntimeRequest,
         explicit: Option<Lineage>,
+        parent_template: Option<crate::fold::PinnedTemplate>,
+        inherited_fast: bool,
     ) -> AgentResult {
         use crate::driver::{Config, Driver};
         use crate::nanotools::NanoTools;
@@ -349,7 +351,7 @@ impl AntigravityHarness {
             Some(state) if state.facts_only() && state.facts().is_some() => {
                 Some(acquire_facts(state).await?)
             }
-            Some(state) => Some(acquire(state, spec.thinking).await?),
+            Some(state) => Some(acquire(state, spec.thinking, inherited_fast).await?),
             None => None,
         };
         let stored = durable.as_ref().and_then(|durable| durable.stored.clone());
@@ -382,6 +384,11 @@ impl AntigravityHarness {
             Some(facts) => Some(facts.read(Folded::of).await?),
             None => None,
         };
+        let folded_template = match (&folded, &facts) {
+            (Some(folded), _) => folded.template.clone(),
+            (None, Some(facts)) => facts.read(|fold| fold.template().cloned()).await?,
+            (None, None) => None,
+        };
         let child = explicit.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::FactsChildModelUnrestored);
         let folded_settings = folded.as_ref().filter(|_| explicit.is_none() || child);
@@ -394,7 +401,7 @@ impl AntigravityHarness {
             .unwrap_or(model);
         let thinking = durable
             .as_ref()
-            .and_then(|durable| durable.initial)
+            .and_then(|durable| durable.initial.map(|initial| initial.thinking))
             .or_else(|| {
                 let thinking = folded_settings?.thinking?;
                 let explicit = !child
@@ -403,6 +410,19 @@ impl AntigravityHarness {
                 (!explicit).then_some(thinking)
             })
             .unwrap_or(spec.thinking);
+        let fast_mode = if let Some(payload) = stored.as_ref().or(imported.as_ref()) {
+            crate::durability::checkpoint_fast_mode(payload)
+                .map_err(nanocode_durability::agent_error)?
+        } else if let Some(initial) = durable.as_ref().and_then(|durable| durable.initial) {
+            model
+                .capabilities(nanocode_agent_core::ModelTransport::Native)
+                .check_service_tier(initial.service_tier)?;
+            initial.service_tier != ServiceTier::Standard
+        } else {
+            folded_settings
+                .and_then(|folded| folded.fast_mode)
+                .unwrap_or(inherited_fast)
+        };
         let fresh = folded
             .as_ref()
             .is_none_or(|folded| folded.resumed.contents.is_empty());
@@ -551,7 +571,29 @@ impl AntigravityHarness {
             system.push('\n');
             system.push_str(&crate::prompts::session_information(&app_data, &session));
         }
-        let prefix = Prefix::new(&system, &nano.declarations);
+        let is_fork = matches!(
+            lineage.origin,
+            nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
+        );
+        let resumed_pinned = folded_template
+            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
+        let fork_pinned = parent_template
+            .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
+        let (pinned_template, tool_result_clearing, pending_system_notice) =
+            if let Some(pinned) = resumed_pinned.or(fork_pinned) {
+                let notice = (system != pinned.system)
+                    .then(|| template_drift_notice(&pinned.system, &system));
+                let clearing = pinned.clearing;
+                (pinned, clearing, notice)
+            } else {
+                let pinned = crate::fold::PinnedTemplate {
+                    system,
+                    declarations: nano.declarations.clone(),
+                    clearing: self.tool_result_clearing,
+                };
+                (pinned, self.tool_result_clearing, None)
+            };
+        let prefix = Prefix::new(&pinned_template.system, &pinned_template.declarations);
         let ids = Ids {
             cascade: session.clone(),
             trajectory: new_id(&format!("trajectory{session}")),
@@ -594,9 +636,12 @@ impl AntigravityHarness {
             facts,
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
-            tool_result_clearing: self.tool_result_clearing,
+            tool_result_clearing,
             images,
+            pinned_template,
+            pending_system_notice,
         });
+        driver.inner.set_fast_mode(fast_mode)?;
         factory.bind(&driver.inner);
         let driver = match folded {
             Some(folded) => driver.restore_facts(folded.resumed),
@@ -657,7 +702,9 @@ const MAINTENANCE_KINDS: &[&str] = &["compact"];
 struct Folded {
     model: Option<ModelSelection>,
     thinking: Option<Thinking>,
+    fast_mode: Option<bool>,
     resumed: crate::fold::Resumed,
+    template: Option<crate::fold::PinnedTemplate>,
 }
 
 impl Folded {
@@ -665,9 +712,28 @@ impl Folded {
         let settings = fold.settings().cloned();
         Self {
             model: settings.as_ref().map(|(model, _)| model.clone()),
+            fast_mode: settings.as_ref().map(|_| fold.fast_mode()),
             thinking: settings.map(|(_, thinking)| thinking),
             resumed: fold.resumed(),
+            template: fold.template().cloned(),
         }
+    }
+}
+
+fn template_drift_notice(pinned: &str, live: &str) -> String {
+    let pinned_lines: Vec<&str> = pinned.lines().collect();
+    let live_lines: Vec<&str> = live.lines().collect();
+    let common = pinned_lines
+        .iter()
+        .zip(live_lines.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let delta = live_lines[common..].join("\n");
+    let trimmed = delta.trim();
+    if trimmed.is_empty() {
+        "Session context updated; preserving original cached system prefix.".to_owned()
+    } else {
+        format!("Updated session context (preserving cached system prefix):\n{trimmed}")
     }
 }
 
@@ -680,13 +746,14 @@ struct Acquired {
     store: nanocode_durability::SharedStore,
     stored: Option<serde_json::Value>,
     pages: Option<crate::pages::Pages>,
-    initial: Option<Thinking>,
+    initial: Option<nanocode_durability::InitialSettings>,
     record: Option<nanocode_durability::SessionRecord>,
 }
 
 async fn acquire(
     state: nanocode_durability::DurableSession,
     thinking: Thinking,
+    fast_mode: bool,
 ) -> Result<Acquired> {
     use nanocode_durability::agent_error;
     let journal = state.child_journal();
@@ -694,7 +761,7 @@ async fn acquire(
     let (owner, stored) = state
         .acquire_agent_with_initial(nanocode_durability::InitialSettings {
             thinking,
-            service_tier: nanocode_agent_core::ServiceTier::Standard,
+            service_tier: ServiceTier::from_fast_mode(fast_mode),
         })
         .await
         .map_err(agent_error)?;
@@ -724,10 +791,7 @@ async fn acquire(
     };
     let initial = match &stored {
         Some(_) => None,
-        None => record
-            .as_ref()
-            .and_then(|record| record.initial)
-            .map(|initial| initial.thinking),
+        None => record.as_ref().and_then(|record| record.initial),
     };
     Ok(Acquired {
         log: state.facts(),

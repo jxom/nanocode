@@ -106,7 +106,7 @@ impl ClaudeModel {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GeminiTokens {
     pub input_tokens: u64,
 
@@ -122,13 +122,26 @@ struct GeminiRates {
     output: u64,
 }
 
-const GEMINI_4_NEON: GeminiRates = GeminiRates {
-    input: 3_000,
-    cached_input: 150,
-    output: 15_000,
+#[derive(Clone, Copy)]
+struct GeminiTiers {
+    standard: GeminiRates,
+    priority: GeminiRates,
+}
+
+const GEMINI_4_NEON: GeminiTiers = GeminiTiers {
+    standard: GeminiRates {
+        input: 3_000,
+        cached_input: 150,
+        output: 15_000,
+    },
+    priority: GeminiRates {
+        input: 5_400,
+        cached_input: 270,
+        output: 27_000,
+    },
 };
 
-fn gemini_rates(model: &str) -> Option<GeminiRates> {
+fn gemini_rates(model: &str) -> Option<GeminiTiers> {
     let lower = model.trim().to_ascii_lowercase();
     let name = lower.strip_prefix("models/").unwrap_or(&lower);
     let matches = |prefix: &str| {
@@ -140,14 +153,50 @@ fn gemini_rates(model: &str) -> Option<GeminiRates> {
 
 #[must_use]
 pub fn estimate_gemini_cost(model: &str, tokens: GeminiTokens) -> Option<EstimatedUsdCost> {
-    let rates = gemini_rates(model)?;
-    let cached = tokens.cached_input_tokens.min(tokens.input_tokens);
-    let uncached = tokens.input_tokens.saturating_sub(cached);
-    Some(EstimatedUsdCost::new(
-        UsdAmount::saturating_mul(uncached, rates.input),
-        UsdAmount::saturating_mul(cached, rates.cached_input),
-        UsdAmount::default(),
-        UsdAmount::saturating_mul(tokens.output_tokens, rates.output),
-        ServiceTier::Standard,
-    ))
+    tokens.estimate_with_priority(model, GeminiTokens::default())
+}
+
+impl GeminiTokens {
+    #[must_use]
+    pub fn estimate_with_priority(self, model: &str, priority: Self) -> Option<EstimatedUsdCost> {
+        let GeminiTiers {
+            standard: rates,
+            priority: premium,
+        } = gemini_rates(model)?;
+        let cached = self.cached_input_tokens.min(self.input_tokens);
+        let priority_cached = priority.cached_input_tokens.min(priority.input_tokens);
+        let charge = |total: u64, fast: u64, standard_rate, priority_rate| {
+            let standard = total.checked_sub(fast)?;
+            Some(
+                UsdAmount::saturating_mul(standard, standard_rate)
+                    .saturating_add(UsdAmount::saturating_mul(fast, priority_rate)),
+            )
+        };
+        Some(EstimatedUsdCost::new(
+            charge(
+                self.input_tokens - cached,
+                priority.input_tokens - priority_cached,
+                rates.input,
+                premium.input,
+            )?,
+            charge(
+                cached,
+                priority_cached,
+                rates.cached_input,
+                premium.cached_input,
+            )?,
+            UsdAmount::default(),
+            charge(
+                self.output_tokens,
+                priority.output_tokens,
+                rates.output,
+                premium.output,
+            )?,
+            if priority == Self::default() {
+                ServiceTier::Standard
+            } else {
+                ServiceTier::Priority
+            },
+        ))
+    }
 }
