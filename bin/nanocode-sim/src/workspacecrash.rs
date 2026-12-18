@@ -74,7 +74,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use nanocode_code_mode::engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent, backend};
@@ -1015,16 +1015,21 @@ impl backend::Backend for Storage {
         let path = Self::path(path);
         Self::on(|files| async move {
             let stat = files.stat(&path, true).get().await?;
-            Ok(if stat.kind == Kind::Dir {
-                backend::Stat {
-                    kind: backend::Kind::Directory,
-                    size: 0,
-                }
+            let offset = Duration::from_nanos(stat.mtime_ns.unsigned_abs());
+            let modified = if stat.mtime_ns < 0 {
+                UNIX_EPOCH - offset
             } else {
-                backend::Stat {
-                    kind: backend::Kind::File,
-                    size: stat.size,
-                }
+                UNIX_EPOCH + offset
+            };
+            Ok(backend::Stat {
+                kind: if stat.kind == Kind::Dir {
+                    backend::Kind::Directory
+                } else {
+                    backend::Kind::File
+                },
+                size: stat.size,
+                mode: Some(stat.mode),
+                modified: Some(modified),
             })
         })
     }

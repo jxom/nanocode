@@ -124,8 +124,7 @@ const helpers = install(globalThis);
 globalThis.__nanocodeStart = function (prelude) {
   delete globalThis.__nanocodeStart;
   emit = globalThis.text;
-  globalThis.text = helpers.text;
-  globalThis.image = helpers.image;
+  Object.assign(globalThis, helpers.globals);
   const context = globalThis.ALL_TOOLS;
   const tools = context[0];
   const numbers = context[1];

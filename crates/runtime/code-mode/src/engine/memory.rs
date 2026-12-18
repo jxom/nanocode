@@ -4,14 +4,9 @@ use std::{fs, path::Path};
 const ARENA_COPIES: u64 = 2;
 
 pub(crate) fn machine_cell_memory() -> usize {
-    // Bare Wasm has no machine memory probe. Leave linear memory for the host and compiler.
-    if cfg!(target_family = "wasm") {
-        return 64 << 20;
-    }
-    available()
-        .map(|bytes| bytes / ARENA_COPIES)
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .unwrap_or(usize::MAX)
+    let heap = zembed::Limits::default().memory_bytes;
+    let bytes = available().map_or(heap, |bytes| heap.min(bytes / ARENA_COPIES));
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 #[cfg(target_os = "linux")]

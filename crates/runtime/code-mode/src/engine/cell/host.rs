@@ -251,6 +251,7 @@ impl Machine {
                     tool,
                     input,
                     omitted,
+                    ..
                 }) => {
                     let weight = if state.journaling() {
                         input.to_string().len()
@@ -278,7 +279,17 @@ impl Machine {
                     }
                 }
                 Event::Yield => state.send(RuntimeEvent::Yielded { cell_id }),
+                Event::Log(log) => state.push_text(log.text),
+                Event::Notice(text) => state.send(RuntimeEvent::Notify {
+                    cell_id,
+                    text: without_data_urls(text),
+                }),
+                Event::Call(Call::Clock) => return Err("Unexpected zembed clock call".to_owned()),
                 Event::Message { .. } => return Err("Unexpected zembed message".to_owned()),
+                Event::Output(Output::Audio { data_url }) => {
+                    let content = json!({"type":"input_audio","audio_url":data_url});
+                    state.content(&content.to_string()).map_err(|e| e.0)?;
+                }
                 Event::Output(Output::Image { data_url, detail }) => {
                     let content =
                         json!({"type":"input_image","image_url":data_url,"detail":detail});
@@ -315,7 +326,7 @@ impl Machine {
     }
 }
 pub struct EmbeddedHost {
-    spare: Option<(Sandbox, Cell)>,
+    spare: Option<Sandbox>,
     state: ExecutionState,
     machine: Option<Machine>,
     #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
@@ -380,6 +391,7 @@ impl EmbeddedHost {
                     sandbox::FsOptions {
                         backend: Some(backend.clone()),
                         root: Some(root.clone()),
+                        ..Default::default()
                     }
                     .into(),
                 );
@@ -450,12 +462,16 @@ impl EmbeddedHost {
         if tools.image_reader {
             script.push_str(" const __pending = __images(); if (__pending) await __pending;");
         }
-        let (owner, spare) = self.spare.take().unzip();
-        let sandbox = match owner {
+        let limits = limits();
+        let sandbox = match self.spare.take() {
             Some(sandbox) if root.is_none() => sandbox,
             _ => Sandbox::create_lite(sandbox::Create {
                 tools: self.tools(),
                 random: random(),
+                limits: sandbox::Limits {
+                    fuel: Some(10_000_000_000),
+                    ..Default::default()
+                },
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?,
@@ -464,10 +480,10 @@ impl EmbeddedHost {
             prefix_lines,
             cell: sandbox
                 .js
-                .spawn_reusing(
+                .spawn_with(
                     &script,
                     SpawnOptions {
-                        limits: limits(),
+                        limits,
                         all_tools: Some(&context),
                         stored,
                         storage_bytes: cell_memory()
@@ -475,7 +491,6 @@ impl EmbeddedHost {
                             .map_err(|e: std::num::TryFromIntError| e.to_string())?,
                         ..Default::default()
                     },
-                    spare,
                 )
                 .map_err(|e| e.to_string())?,
             sandbox,
@@ -519,10 +534,7 @@ impl EmbeddedHost {
                 nanocode_platform::sleep(delay).await;
             }
             if matches!(machine.phase, Phase::Finished) {
-                self.spare = self
-                    .machine
-                    .take()
-                    .map(|machine| (machine.sandbox, machine.cell));
+                self.spare = self.machine.take().map(|machine| machine.sandbox);
                 self.state.clear();
             }
         }

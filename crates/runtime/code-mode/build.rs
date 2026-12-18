@@ -25,7 +25,7 @@ fn main() -> io::Result<()> {
     fs::write(&image, script)?;
     let mut zig = Command::new("zig");
     zig.current_dir(&root)
-        .args(["build", "rust", "-Dimage-contract=nanocode"]);
+        .args(["build", "core", "-Dimage-contract=nanocode"]);
     if builtins {
         zig.arg("-Dlib=node");
         for file in ["runtime", "collator"] {
@@ -59,6 +59,6 @@ fn main() -> io::Result<()> {
         "cargo:rustc-link-search=native={}",
         out.join("lib").display()
     );
-    println!("cargo:rustc-link-lib=static=zembed");
+    println!("cargo:rustc-link-lib=static=zembedcore");
     Ok(())
 }

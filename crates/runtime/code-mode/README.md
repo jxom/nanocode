@@ -1,22 +1,28 @@
 # Code Mode
 
-`engine::EmbeddedHost` runs JavaScript cells with zembed on native and WASM hosts.
-Native builds and the `local-cells-builtins` feature select zembed's Node
-library, which includes Web APIs. Nanocode adds its tool, content and journal helpers to the image.
-Without it, the image includes only console and UTF-8 helpers alongside
-Nanocode's scripts.
+`engine::EmbeddedHost` runs JavaScript and TypeScript cells on native and Wasm hosts.
+The build uses Zig 0.17.1 to compile Nanocode's tool, content and journal helpers
+into a custom Zembed 0.34.0 image.
+
+Native builds and Wasm with `local-cells-builtins` include the Node and Web APIs.
+Wasm with `local-cells` alone adds only console and UTF-8 helpers to the base image.
 
 `start_cell` starts a fresh context with tool definitions and stored JSON values.
 `read_event` yields tool calls, content, notifications, explicit yields, completion
 or script failure. `send_tool_result` resolves or rejects a nested tool call.
 
-Each active cell keeps its zembed `Sandbox` alive across pauses and tool calls.
+Each active cell keeps its Zembed `Sandbox` alive across pauses and tool calls.
 The sandbox caps the guest heap at 64 MiB and fuel at 10 billion units.
-Nanocode can lower both limits. On WASM it supplies the sandbox's random source.
-Journal replay uses recorded bytes, clock readings and random numbers in the
-original order. The Node library grants no network or host filesystem access by
-default. `with_workspace` serves Node filesystem calls from a zembed storage
-backend (`backend::Backend`) shown at one virtual root.
+Nanocode can lower both limits. On Wasm it supplies the clock and random source.
+
+Nanocode replays recorded tool results, timers, clock readings, random numbers
+and bytes from the cell journal in order. Guest text stays separate from journal entries,
+including text in MCP content blocks and generated image hints.
+
+The Node library grants no network or host filesystem access by default.
+`with_workspace` serves Node filesystem calls from a Zembed storage backend
+(`backend::Backend`) at one virtual root. `backend::Stat` can supply permission
+bits and a modification time for each path.
 
 With the Node library, a prelude can call `callSync('ws', request)` under the same root.
 The first access to Intl, Temporal or a locale method in each cell loads the
