@@ -24,6 +24,7 @@ mod login;
 mod mcp_config;
 mod models;
 mod naming;
+mod nvim;
 mod opencode_console;
 mod opencode_go;
 mod openrouter;
@@ -41,6 +42,7 @@ mod split;
 mod stream;
 mod telemetry;
 mod tempo;
+mod update;
 mod vertex_claude;
 mod view;
 
@@ -448,6 +450,8 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             Some(Command::Hand(args)) => hand(args).await,
             #[cfg(unix)]
             Some(Command::Cua(args)) => cua::cua(args).await,
+            #[cfg(unix)]
+            Some(Command::Update) => update::update().await,
             Some(Command::Setup(args)) => setup::setup(args).await,
             Some(Command::Login(args)) if args.opencode => opencode_login().await,
             Some(Command::Login(mut args)) => {

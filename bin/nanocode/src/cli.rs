@@ -27,6 +27,8 @@ pub enum Command {
     },
     #[cfg(unix)]
     Cua(CuaArgs),
+    #[cfg(unix)]
+    Update,
     Setup(SetupArgs),
     Login(LoginArgs),
     Default {
@@ -97,28 +99,6 @@ pub struct CuaArgs {
 }
 
 #[derive(Clone, Debug)]
-pub struct CuaRunArgs {
-    pub task: String,
-    pub pid: Option<i64>,
-    pub app: Option<String>,
-    pub model: Option<String>,
-    pub thinking: Option<String>,
-    pub detail: Option<String>,
-    pub max_steps: Option<u64>,
-    pub api_base: Option<String>,
-    pub audio_wav: Option<PathBuf>,
-    pub audio_transcript: Option<String>,
-    pub consent_audio: bool,
-    pub no_stdin_steer: bool,
-    pub json: bool,
-    pub sideband: bool,
-    pub transport: Option<String>,
-    pub voice: bool,
-    pub voice_url: Option<String>,
-    pub hud_socket: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug)]
 pub enum CuaCommand {
     Install {
         browser: Vec<String>,
@@ -128,7 +108,6 @@ pub enum CuaCommand {
         browser: Vec<String>,
     },
     Status,
-    Run(CuaRunArgs),
     #[cfg(target_os = "macos")]
     DriverMcp,
     BrowserHost {
@@ -462,6 +441,10 @@ const SESSION: Group = Group::new(&[
         .long("no-alt-screen")
         .env("NANOCODE_NO_ALT_SCREEN")
         .help("Draw on the main screen so transcript lines that scroll off the top stay in the terminal's scrollback, for tmux copy mode and terminal search"),
+    Argument::flag("vim")
+        .long("vim")
+        .env("NANOCODE_VIM")
+        .help("Enable vim modal editing in the composer"),
     Argument::value("notify", "METHOD", Parser::Choice(&NotifyArg::CHOICES))
         .long("notify")
         .env("NANOCODE_NOTIFY")
@@ -819,65 +802,6 @@ const CUA: arguments::Command = arguments::Command::new("cua")
                     .help("Browser name or user data directory (defaults to every one found)")],
             )]),
         arguments::Command::new("status").about("Show what computer use finds on this machine"),
-        arguments::Command::new("run")
-            .about("Run the persistent Astra 6.3 computer-use loop against a target app or pid")
-            .groups(&[Group::named(
-                "Run",
-                &[
-                    Argument::value("pid", "PID", Parser::U64)
-                        .long("pid")
-                        .help("Target running application pid"),
-                    Argument::value("app", "APP", Parser::Text)
-                        .long("app")
-                        .help("Target running application name or bundle identifier"),
-                    Argument::value("model", "MODEL", Parser::Text)
-                        .long("model")
-                        .help("Model id (defaults to gpt-6.3-astra)"),
-                    Argument::value("thinking", "EFFORT", Parser::Text)
-                        .long("thinking")
-                        .help("Reasoning effort (defaults to low)"),
-                    Argument::value("detail", "DETAIL", Parser::Text)
-                        .long("detail")
-                        .help("Default frame detail: low, original or auto"),
-                    Argument::value("max_steps", "STEPS", Parser::U64)
-                        .long("max-steps")
-                        .help("Maximum model turns before stopping"),
-                    Argument::value("api_base", "URL", Parser::Text)
-                        .long("api-base")
-                        .help("Responses API base URL"),
-                    Argument::value("audio_wav", "FILE", Parser::Path)
-                        .long("audio-wav")
-                        .help("Optional synthetic or consented WAV file for voice steering"),
-                    Argument::value("audio_transcript", "TEXT", Parser::Text)
-                        .long("audio-transcript")
-                        .help("Fallback transcript when endpoint rejects input_audio"),
-                    Argument::flag("consent_audio")
-                        .long("consent-audio")
-                        .help("Explicit consent to send provided audio file"),
-                    Argument::flag("no_stdin_steer")
-                        .long("no-stdin-steer")
-                        .help("Disable background stdin live steering"),
-                    Argument::flag("json")
-                        .long("json")
-                        .help("Emit structured HUD JSONL events"),
-                    Argument::flag("sideband")
-                        .long("sideband")
-                        .help("Run as Codex-style JSONL sideband executor"),
-                    Argument::value("transport", "MODE", Parser::Text)
-                        .long("transport")
-                        .help("Model transport: ws (persistent responses_websocket_v2) or http"),
-                    Argument::flag("voice")
-                        .long("voice")
-                        .help("Enable optional Realtime voice-to-CUA pipe (headless Skydive when omitted)"),
-                    Argument::value("voice_url", "URL", Parser::Text)
-                        .long("voice-url")
-                        .help("Optional Realtime WebSocket URL for voice-to-CUA steering"),
-                    Argument::value("hud_socket", "SOCKET", Parser::Path)
-                        .long("hud-socket")
-                        .help("Optional local Unix socket streaming live HUD frames/cursor and accepting instant interrupts"),
-                    Argument::trailing("task", "TASK"),
-                ],
-            )]),
         #[cfg(target_os = "macos")]
         arguments::Command::new("driver-mcp").hidden(),
         arguments::Command::new("browser-host")
@@ -982,6 +906,9 @@ pub static COMMAND: arguments::Command = arguments::Command::new("nanocode")
             )]),
         #[cfg(unix)]
         CUA,
+        #[cfg(unix)]
+        arguments::Command::new("update")
+            .about("Install the latest nanocode release over this one, if it is newer"),
         SETUP,
         LOGIN,
         DEFAULT,
@@ -1031,6 +958,8 @@ impl Command {
             },
             #[cfg(unix)]
             "cua" => Self::Cua(CuaArgs::from_matches(matches)),
+            #[cfg(unix)]
+            "update" => Self::Update,
             "setup" => Self::Setup(SetupArgs::from_matches(matches)),
             "login" => Self::Login(LoginArgs::from_matches(matches)),
             "default" => Self::Default {
@@ -1054,26 +983,6 @@ impl CuaArgs {
                 browser: matches.texts("browser"),
             },
             "status" => CuaCommand::Status,
-            "run" => CuaCommand::Run(CuaRunArgs {
-                task: matches.texts("task").join(" "),
-                pid: matches.u64("pid").map(|v| v as i64),
-                app: matches.text("app"),
-                model: matches.text("model"),
-                thinking: matches.text("thinking"),
-                detail: matches.text("detail"),
-                max_steps: matches.u64("max_steps"),
-                api_base: matches.text("api_base"),
-                audio_wav: matches.path("audio_wav"),
-                audio_transcript: matches.text("audio_transcript"),
-                consent_audio: matches.flag("consent_audio"),
-                no_stdin_steer: matches.flag("no_stdin_steer"),
-                json: matches.flag("json"),
-                sideband: matches.flag("sideband"),
-                transport: matches.text("transport"),
-                voice: matches.flag("voice"),
-                voice_url: matches.text("voice_url"),
-                hud_socket: matches.path("hud_socket"),
-            }),
             #[cfg(target_os = "macos")]
             "driver-mcp" => CuaCommand::DriverMcp,
             "browser-host" => CuaCommand::BrowserHost {
@@ -1116,6 +1025,7 @@ pub struct SessionArgs {
     pub home: Option<PathBuf>,
     pub no_mouse: bool,
     pub no_alt_screen: bool,
+    pub vim: bool,
     pub notify: Option<NotifyArg>,
     pub no_reasoning_replay: bool,
     pub tool_output_token_limit: Option<u64>,
@@ -1290,6 +1200,7 @@ impl SessionArgs {
             home: matches.path("home"),
             no_mouse: matches.flag("no_mouse"),
             no_alt_screen: matches.flag("no_alt_screen"),
+            vim: matches.flag("vim"),
             notify: matches.choice("notify").map(|index| NotifyArg::ALL[index]),
             no_reasoning_replay: matches.flag("no_reasoning_replay"),
             tool_output_token_limit: matches.u64("tool_output_token_limit"),
@@ -1341,6 +1252,7 @@ impl SessionArgs {
             home: self.home.or(root.home),
             no_mouse: self.no_mouse || root.no_mouse,
             no_alt_screen: self.no_alt_screen || root.no_alt_screen,
+            vim: self.vim || root.vim,
             notify: self.notify.or(root.notify),
             no_reasoning_replay: self.no_reasoning_replay || root.no_reasoning_replay,
             tool_output_token_limit: self
