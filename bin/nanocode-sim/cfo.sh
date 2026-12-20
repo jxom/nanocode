@@ -370,6 +370,8 @@ default_table='
 1 canary_host_interrupt_codex_identified_refused canary:8 --scenario host_interrupt --mutation codex_identified_refused
 1 canary_host_interrupt_claude_identified_refused canary:8 --scenario host_interrupt --mutation claude_identified_refused
 1 canary_host_interrupt_codex_nudge_reply_replaces canary:8 --scenario host_interrupt --mutation codex_nudge_reply_replaces
+1 canary_host_interrupt_generation_eof_retried canary --scenario host_interrupt --mutation generation_eof_retried
+1 canary_host_interrupt_generation_eof_before_selection canary --scenario host_interrupt --mutation generation_eof_before_selection
 1 canary_host_interrupt_turn_rate_limit_unclassified canary --scenario host_interrupt --mutation turn_rate_limit_unclassified
 1 canary_host_interrupt_antigravity_facts_journal_on_store canary:16 --scenario host_interrupt --mutation antigravity_facts_journal_on_store
 1 canary_host_interrupt_antigravity_facts_resume_executes canary:16 --scenario host_interrupt --mutation antigravity_facts_resume_executes
@@ -382,6 +384,7 @@ default_table='
 1 canary_host_interrupt_fenced_log_reused canary:8 --scenario host_interrupt --mutation fenced_log_reused
 4 antigravity_durable pass --scenario antigravity_durable
 2 antigravity_durable_twice pass --scenario antigravity_durable --twice
+1 canary_configured_providers_missing canary:8 --scenario antigravity_durable --mutation configured_providers_missing
 1 canary_antigravity_moved_forgets_results canary:8 --scenario antigravity_durable --mutation antigravity_moved_forgets_results
 1 canary_antigravity_revision_missing canary:8 --scenario antigravity_durable --mutation antigravity_revision_missing
 1 canary_antigravity_host_context_missing canary:8 --scenario antigravity_durable --mutation antigravity_host_context_missing
@@ -412,6 +415,7 @@ default_table='
 1 canary_antigravity_nested_result_unparented canary:8 --scenario antigravity_durable --mutation antigravity_nested_result_unparented
 1 canary_antigravity_busy_ignored canary:8 --scenario antigravity_durable --mutation antigravity_busy_ignored
 1 canary_antigravity_default_tools_missing canary:8 --scenario antigravity_durable --mutation antigravity_default_tools_missing
+1 canary_antigravity_web_search_uses_agent canary:8 --scenario antigravity_durable --mutation antigravity_web_search_uses_agent
 1 canary_antigravity_close_skipped canary:8 --scenario antigravity_durable --mutation antigravity_close_skipped
 1 canary_antigravity_steps_repeat canary:8 --scenario antigravity_durable --mutation antigravity_steps_repeat
 1 canary_antigravity_steer_boundary_per_process canary:8 --scenario antigravity_durable --mutation antigravity_steer_boundary_per_process
@@ -444,6 +448,10 @@ default_table='
 1 canary_antigravity_model_retries_keeps_stale canary:8 --scenario antigravity_durable --mutation antigravity_model_retries_keeps_stale
 1 canary_antigravity_neon_alias_unresolved canary:8 --scenario antigravity_durable --mutation antigravity_neon_alias_unresolved
 1 canary_antigravity_routed_session_id_dropped canary:8 --scenario antigravity_durable --mutation antigravity_routed_session_id_dropped
+1 canary_antigravity_user_rules_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dropped
+1 canary_antigravity_user_rules_dedupe_dropped canary:8 --scenario antigravity_durable --mutation antigravity_user_rules_dedupe_dropped
+1 canary_antigravity_read_image_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_dropped
+1 canary_antigravity_read_image_structured_dropped canary:8 --scenario antigravity_durable --mutation antigravity_read_image_structured_dropped
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -997,6 +1005,7 @@ default_table='
 1 canary_cold_resume_wire_codex_facts_cache_key_unrestored canary:4 --scenario cold_resume_wire --mutation codex_facts_cache_key_unrestored
 1 canary_cold_resume_wire_codex_checkpoint_missing_no_fallback canary:4 --scenario cold_resume_wire --mutation codex_checkpoint_missing_no_fallback
 1 canary_cold_resume_wire_pi_cache_state_unrestored canary:4 --scenario cold_resume_wire --mutation pi_cache_state_unrestored
+1 canary_cold_resume_wire_gates_preloaded_tools_unbound canary:4 --scenario cold_resume_wire --mutation gates_preloaded_tools_unbound
 1 canary_prompt_cache_pi_google_raw_thoughts_echoed canary:8 --scenario prompt_cache --mutation pi_google_raw_thoughts_echoed
 1 canary_prompt_cache_pi_google_session_id_omitted canary:8 --scenario prompt_cache --mutation pi_google_session_id_omitted
 # catalogs_decoded_per_load: OneLog-only: log_common::shared::shared_catalog, reached from OneLog and the OneLog thread scope's ThreadJournals; GateCells keeps no shared catalog.
