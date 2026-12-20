@@ -325,8 +325,22 @@ impl Machine {
         Ok(())
     }
 }
+/// A finished cell and its sandbox that a later host in this thread can recycle.
+struct Pooled {
+    sandbox: Sandbox,
+    cell: Cell,
+    #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+    transfers: Arc<nanocode_sync::Slot<crate::engine::bytes::Transfers>>,
+}
+
+thread_local! {
+    static POOL: std::cell::RefCell<Vec<Pooled>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const POOL_SIZE: usize = 2;
+
 pub struct EmbeddedHost {
-    spare: Option<Sandbox>,
+    spare: Option<(Sandbox, Cell)>,
     state: ExecutionState,
     machine: Option<Machine>,
     #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
@@ -335,6 +349,29 @@ pub struct EmbeddedHost {
     transfers: Arc<nanocode_sync::Slot<crate::engine::bytes::Transfers>>,
     #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
     byte_handles: Vec<u64>,
+}
+
+impl Drop for EmbeddedHost {
+    fn drop(&mut self) {
+        if self.workspace_root().is_some() {
+            return;
+        }
+        let Some((sandbox, cell)) = self.spare.take() else {
+            return;
+        };
+        let pooled = Pooled {
+            sandbox,
+            cell,
+            #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+            transfers: self.transfers.clone(),
+        };
+        POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < POOL_SIZE {
+                pool.push(pooled);
+            }
+        });
+    }
 }
 
 impl EmbeddedHost {
@@ -363,6 +400,12 @@ impl EmbeddedHost {
     ) -> Self {
         self.workspace = Some((root, backend));
         self
+    }
+    fn workspace_root(&self) -> Option<&str> {
+        #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+        return self.workspace.as_ref().map(|(root, _)| root.as_str());
+        #[cfg(not(any(not(target_family = "wasm"), feature = "local-cells-builtins")))]
+        None
     }
     pub async fn spawn_available() -> Result<Self, String> {
         Self::spawn()
@@ -412,6 +455,15 @@ impl EmbeddedHost {
     ) -> Result<(), String> {
         self.machine = None;
         self.state.events.clear();
+        if self.spare.is_none() && self.workspace_root().is_none()
+            && let Some(pooled) = POOL.with(|pool| pool.borrow_mut().pop())
+        {
+            #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
+            {
+                self.transfers = pooled.transfers;
+            }
+            self.spare = Some((pooled.sandbox, pooled.cell));
+        }
         #[cfg(any(not(target_family = "wasm"), feature = "local-cells-builtins"))]
         self.transfers
             .put(crate::engine::bytes::Transfers::new(std::mem::take(
@@ -463,24 +515,27 @@ impl EmbeddedHost {
             script.push_str(" const __pending = __images(); if (__pending) await __pending;");
         }
         let limits = limits();
-        let sandbox = match self.spare.take() {
-            Some(sandbox) if root.is_none() => sandbox,
-            _ => Sandbox::create_lite(sandbox::Create {
-                tools: self.tools(),
-                random: random(),
-                limits: sandbox::Limits {
-                    fuel: Some(10_000_000_000),
+        let (sandbox, previous) = match self.spare.take() {
+            Some((sandbox, cell)) if root.is_none() => (sandbox, Some(cell)),
+            _ => (
+                Sandbox::create_lite(sandbox::Create {
+                    tools: self.tools(),
+                    random: random(),
+                    limits: sandbox::Limits {
+                        fuel: Some(10_000_000_000),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            })
-            .map_err(|e| e.to_string())?,
+                })
+                .map_err(|e| e.to_string())?,
+                None,
+            ),
         };
         self.machine = Some(Machine {
             prefix_lines,
             cell: sandbox
                 .js
-                .spawn_with(
+                .spawn_reusing(
                     &script,
                     SpawnOptions {
                         limits,
@@ -491,6 +546,7 @@ impl EmbeddedHost {
                             .map_err(|e: std::num::TryFromIntError| e.to_string())?,
                         ..Default::default()
                     },
+                    previous,
                 )
                 .map_err(|e| e.to_string())?,
             sandbox,
@@ -534,7 +590,10 @@ impl EmbeddedHost {
                 nanocode_platform::sleep(delay).await;
             }
             if matches!(machine.phase, Phase::Finished) {
-                self.spare = self.machine.take().map(|machine| machine.sandbox);
+                self.spare = self
+                    .machine
+                    .take()
+                    .map(|machine| (machine.sandbox, machine.cell));
                 self.state.clear();
             }
         }

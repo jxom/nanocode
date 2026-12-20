@@ -5,6 +5,7 @@ if (globalThis.__zembedBind) {
   globalThis.__zembedBind = callback => {
     delete globalThis.__zembedBind;
     sync = callback;
+    bindOutput();
   };
   const request = (op, input) => {
     const data = sync(stringify([op, input]));
@@ -121,10 +122,14 @@ const clock = globalThis.performance;
 globalThis.performance = { now: () => clock.now() };
 const helpers = install(globalThis);
 
-globalThis.__nanocodeStart = function (prelude) {
-  delete globalThis.__nanocodeStart;
+function bindOutput() {
   emit = globalThis.text;
   Object.assign(globalThis, helpers.globals);
+}
+
+globalThis.__nanocodeStart = function (prelude) {
+  delete globalThis.__nanocodeStart;
+  if (!sync) bindOutput();
   const context = globalThis.ALL_TOOLS;
   const tools = context[0];
   const numbers = context[1];

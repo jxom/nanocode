@@ -139,7 +139,7 @@ categories = ["api-bindings", "asynchronous", "development-tools"]
 publish = true
 
 [workspace.dependencies]
-zembed = { git = "https://github.com/wevm/zembed", rev = "02f82d87becc6af220dfc177b8a9f6721d8feb12" }
+zembed = { git = "https://github.com/wevm/zembed", rev = "ad98f58ce57c2c036e6cab45316267a03f8dc879" }
 nanocode-backend-claude-tools = { version = "1.0.0", path = "crates/backends/claude/tools" }
 nanocode-agent-types = { version = "1.0.0", path = "crates/core/agent-types" }
 nanocode-hedge = { version = "1.0.0", path = "crates/core/hedge" }
@@ -772,6 +772,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.wasm.package.zembed]
+opt-level = 3
 
 [profile.wasm.package.memchr]
 opt-level = 3

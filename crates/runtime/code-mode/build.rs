@@ -24,15 +24,26 @@ fn main() -> io::Result<()> {
     let image = out.join("nanocode.js");
     fs::write(&image, script)?;
     let mut zig = Command::new("zig");
-    zig.current_dir(&root)
-        .args(["build", "core", "-Dimage-contract=nanocode"]);
+    zig.current_dir(&root).args([
+        "build",
+        "core",
+        "-Dcore-interpreters=none",
+        "-Dimage-contract=nanocode",
+    ]);
     if builtins {
         zig.arg("-Dlib=node");
-        for file in ["runtime", "collator"] {
+    }
+    // Native builds defer Zembed's Intl until a cell first touches it: runtime.js holds the
+    // polyfill's remaining constructors and Temporal, and native.js binds Zembed's native
+    // formatter, which Zembed links when a script path ends in lib/intl/native.js. Wasm
+    // builds leave Intl out, as djs's Wasm build does.
+    if builtins && !wasm {
+        fs::create_dir_all(out.join("lib/intl"))?;
+        for file in ["runtime", "native"] {
             let path = PathBuf::from(&root).join(format!("src/lib/intl/{file}.js"));
             println!("cargo:rerun-if-changed={}", path.display());
             let source = fs::read_to_string(path)?;
-            let path = out.join(format!("{file}.js"));
+            let path = out.join(format!("lib/intl/{file}.js"));
             fs::write(&path, format!("// Deferred initializer.\n{source}"))?;
             zig.arg(format!("-Dimage-script={}", path.display()));
         }
@@ -40,7 +51,12 @@ fn main() -> io::Result<()> {
         zig.arg(format!("-Dimage-script={}", path.display()));
     }
     if wasm {
-        zig.args(["-Dtarget=wasm32-freestanding", "-Doptimize=ReleaseSmall"]);
+        zig.args([
+            "-Dtarget=wasm32-freestanding",
+            "-Dcore-cache-init",
+            "-Dcore-host-blocks",
+            "-Doptimize=ReleaseFast",
+        ]);
     } else if env::var_os("HOST") == env::var_os("TARGET") {
         zig.args(["-Dcpu=baseline", "-Doptimize=ReleaseSafe"]);
     } else {
@@ -55,6 +71,9 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("could not build Nanocode's zembed image"));
     }
     println!("cargo:rerun-if-changed=src/engine/image");
+    for path in ["src", "build.zig", "include"] {
+        println!("cargo:rerun-if-changed={}", PathBuf::from(&root).join(path).display());
+    }
     println!(
         "cargo:rustc-link-search=native={}",
         out.join("lib").display()
