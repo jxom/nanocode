@@ -102,6 +102,15 @@ const fn random() -> Option<zembed::Random> {
 
 type Store = HashMap<String, Arc<RawValue>>;
 
+#[derive(serde::Serialize)]
+struct StartContext<'a> {
+    tools: &'a RawValue,
+    numbers: Option<Vec<f64>>,
+    bytes: Vec<&'a Vec<u8>>,
+    root: Option<&'a str>,
+    base: f64,
+}
+
 struct Machine {
     cell: Cell,
     sandbox: Sandbox,
@@ -501,8 +510,14 @@ impl EmbeddedHost {
         let root = self.workspace.as_ref().map(|(root, _)| root.as_str());
         #[cfg(not(any(not(target_family = "wasm"), feature = "local-cells-builtins")))]
         let root = None::<&str>;
-        let context = serde_json::value::to_raw_value(&(&tools.all_tools, replay, bytes, root))
-            .map_err(|e| e.to_string())?;
+        let context = serde_json::value::to_raw_value(&StartContext {
+            tools: &tools.all_tools,
+            numbers: replay,
+            bytes,
+            root,
+            base: self.state.monotonic_base,
+        })
+        .map_err(|e| e.to_string())?;
         let mut script = String::new();
         if tools.image_reader {
             script.push_str("const __images = ");

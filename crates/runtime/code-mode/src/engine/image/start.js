@@ -131,9 +131,8 @@ globalThis.__nanocodeStart = function (prelude) {
   delete globalThis.__nanocodeStart;
   if (!sync) bindOutput();
   const context = globalThis.ALL_TOOLS;
-  const tools = context[0];
-  const numbers = context[1];
-  root = context[3];
+  const { tools, numbers } = context;
+  root = context.root;
   definitions = tools;
   const visible = tools.length ? [] : emptyTools;
   for (let i = 0; i < tools.length; i++) {
@@ -142,8 +141,8 @@ globalThis.__nanocodeStart = function (prelude) {
   }
   globalThis.ALL_TOOLS = tools.length ? Object.freeze(visible) : emptyTools;
   if (numbers) {
-    const bytes = context[2];
-    journal(numbers, emit, Date, Math.random, clock);
+    const bytes = context.bytes;
+    journal(numbers, emit, Date, Math.random, clock, context.base);
     let next = 0;
     recordBytes = (length, live) => {
       const data = next < bytes.length ? bytes[next++] : live(length);

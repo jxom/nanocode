@@ -1,5 +1,6 @@
-function journal(values, emit, OriginalDate, random, performance) {
+function journal(values, emit, OriginalDate, random, performance, base) {
     let next = 0
+    let floor = 0
     const origin = performance.now()
     const read = (kind, live) => {
         const value = next < values.length ? values[next++] : live()
@@ -17,5 +18,8 @@ function journal(values, emit, OriginalDate, random, performance) {
     Object.setPrototypeOf(JournaledDate, OriginalDate)
     globalThis.Date = JournaledDate
     Math.random = () => read('R', random)
-    globalThis.performance.now = () => read('P', () => performance.now() - origin)
+    globalThis.performance.now = () => {
+        floor = read('P', () => Math.max(floor, base + performance.now() - origin))
+        return floor
+    }
 }

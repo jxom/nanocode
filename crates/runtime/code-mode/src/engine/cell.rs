@@ -111,7 +111,6 @@ pub(crate) struct ExecutionState {
     exited: Option<Option<String>>,
     started: Instant,
     monotonic_base: f64,
-    monotonic_floor: f64,
 }
 
 struct Replay {
@@ -155,7 +154,6 @@ impl ExecutionState {
             exited: None,
             started: nanocode_platform::now(),
             monotonic_base: 0.0,
-            monotonic_floor: 0.0,
         }
     }
 
@@ -201,7 +199,6 @@ impl ExecutionState {
         self.exited = None;
         self.started = nanocode_platform::now();
         self.monotonic_base = monotonic_base;
-        self.monotonic_floor = 0.0;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -481,28 +478,16 @@ impl ExecutionState {
         id
     }
 
-    fn value(&mut self, kind: u8, live: f64) -> f64 {
+    fn value(&mut self, kind: u8, value: f64) {
         if !self.journaling() {
-            return live;
+            return;
         }
         let wanted = match kind {
-            0 => JournalEntry::Clock { value: live },
-            1 => JournalEntry::Monotonic {
-                value: live.max(self.monotonic_floor),
-            },
-            _ => JournalEntry::Random { value: live },
+            0 => JournalEntry::Clock { value },
+            1 => JournalEntry::Monotonic { value },
+            _ => JournalEntry::Random { value },
         };
-        match self.expect(wanted, 0) {
-            Expectation::Replayed(JournalEntry::Monotonic { value })
-            | Expectation::Live(JournalEntry::Monotonic { value }) => {
-                self.monotonic_floor = value;
-                value
-            }
-            Expectation::Replayed(
-                JournalEntry::Clock { value } | JournalEntry::Random { value },
-            ) => value,
-            _ => live,
-        }
+        self.expect(wanted, 0);
     }
 
     pub(crate) fn bind_tool(&mut self, id: u64, call: CallId) {
