@@ -110,6 +110,7 @@ struct Machine {
     phase: Phase,
     held: bool,
     results: VecDeque<(u64, String, bool)>,
+    rejected: VecDeque<(CallId, String)>,
     timers: HashMap<u64, CallId>,
 }
 
@@ -174,6 +175,12 @@ impl Machine {
             Phase::Start => self.cell.state().status,
             Phase::Paused => self.cell.proceed().map_err(|e| e.to_string())?.status,
             Phase::Finished => return Ok(None),
+            Phase::Waiting if let Some((call, reason)) = self.rejected.pop_front() => {
+                self.cell
+                    .reject(call, reason)
+                    .map_err(|e| e.to_string())?
+                    .status
+            }
             Phase::Waiting => match state.replaying(false) {
                 Replaying::Diverged(reason) => {
                     state.send(RuntimeEvent::Diverged {
@@ -259,10 +266,10 @@ impl Machine {
                         0
                     };
                     let decoded = (!omitted).then_some(input);
-                    let host_id = state
-                        .tool(&tool, decoded, weight, tool == "__nanocode_copy")
-                        .map_err(|e| e.0)?;
-                    state.bind_tool(host_id, id);
+                    match state.tool(&tool, decoded, weight, tool == "__nanocode_copy") {
+                        Ok(host_id) => state.bind_tool(host_id, id),
+                        Err(Throw(reason)) => self.rejected.push_back((id, reason)),
+                    }
                 }
                 Event::Call(Call::Timer { id, delay_ms }) => {
                     self.timers
@@ -554,6 +561,7 @@ impl EmbeddedHost {
             phase: Phase::Start,
             held: false,
             results: VecDeque::new(),
+            rejected: VecDeque::new(),
             timers: HashMap::new(),
         });
         Ok(())
