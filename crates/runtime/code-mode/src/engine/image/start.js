@@ -43,12 +43,19 @@ if (globalThis.__zembedBind) {
     }
   };
   let file = 0;
+  const reads = new Set(['read', 'list', 'stat', 'lstat', 'readlink', 'realpath', 'exists', 'access']);
+  const unknown = 'This workspace call was running when its cell stopped; its outcome is unknown. '
+    + 'Do not assume it did not run or automatically repeat it.';
+  const live = input => {
+    if (!reads.has(input?.op)) sync(stringify(['tool', ['nanocode', 'journal', null]]));
+    const data = sync(stringify(['fs', input])) || '';
+    return [data, !!data];
+  };
   const recordFile = input => {
-    const [data, ok] = file < files.length
-      ? files[file++]
-      : [sync(stringify(['fs', input])) || ''];
-    emit('W' + stringify({ input, data, ok: ok ?? !!data }));
-    if (!data) throw new Error('Host operation denied');
+    emit('Q' + stringify(input));
+    const [data, ok] = file < files.length ? files[file++] ?? [unknown, false] : live(input);
+    emit('W' + stringify({ data, ok }));
+    if (!ok) throw new Error(data || 'Host operation denied');
     return parse(data);
   };
   const take = value => {

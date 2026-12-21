@@ -102,9 +102,10 @@ const fn random() -> Option<zembed::Random> {
 
 type Store = HashMap<String, Arc<RawValue>>;
 
+const JOURNAL_ACTION: &str = "nanocode.journal";
+
 #[derive(serde::Deserialize)]
-struct WorkspaceCall {
-    input: Value,
+struct WorkspaceResult {
     data: String,
     ok: bool,
 }
@@ -116,7 +117,7 @@ struct StartContext<'a> {
     bytes: Vec<&'a Vec<u8>>,
     root: Option<&'a str>,
     base: f64,
-    files: Vec<(&'a String, bool)>,
+    files: Vec<Option<(&'a String, bool)>>,
 }
 
 struct Machine {
@@ -128,6 +129,7 @@ struct Machine {
     held: bool,
     results: VecDeque<(u64, String, bool)>,
     rejected: VecDeque<(CallId, String)>,
+    journaled: VecDeque<CallId>,
     timers: HashMap<u64, CallId>,
 }
 
@@ -192,6 +194,12 @@ impl Machine {
             Phase::Start => self.cell.state().status,
             Phase::Paused => self.cell.proceed().map_err(|e| e.to_string())?.status,
             Phase::Finished => return Ok(None),
+            Phase::Waiting if let Some(call) = self.journaled.pop_front() => {
+                self.cell
+                    .resolve(call, Value::Null)
+                    .map_err(|e| e.to_string())?
+                    .status
+            }
             Phase::Waiting if let Some((call, reason)) = self.rejected.pop_front() => {
                 self.cell
                     .reject(call, reason)
@@ -270,6 +278,10 @@ impl Machine {
                     let raw = serde_json::value::to_raw_value(&value).map_err(|e| e.to_string())?;
                     state.written.insert(key, Arc::from(raw));
                 }
+                Event::Call(Call::Tool { id, tool, .. }) if tool == JOURNAL_ACTION => {
+                    state.send_checkpoint();
+                    self.journaled.push_back(id);
+                }
                 Event::Call(Call::Tool {
                     id,
                     tool,
@@ -327,10 +339,13 @@ impl Machine {
                         let weight = data.len();
                         state.expect(JournalEntry::Bytes { data }, weight);
                     }
+                    Some(("Q", v)) => {
+                        state.workspace_call(serde_json::from_str(v).map_err(|e| e.to_string())?);
+                    }
                     Some(("W", v)) => {
-                        let call: WorkspaceCall =
+                        let result: WorkspaceResult =
                             serde_json::from_str(v).map_err(|e| e.to_string())?;
-                        state.workspace(call.input, call.data, call.ok);
+                        state.workspace_result(result.data, result.ok);
                     }
                     Some(("N", v)) => state.send(RuntimeEvent::Notify {
                         cell_id,
@@ -518,12 +533,19 @@ impl EmbeddedHost {
                     name,
                     host: true,
                     ..
-                } if name == WORKSPACE_TOOL => calls.push(*id),
+                } if name == WORKSPACE_TOOL => {
+                    calls.push((*id, files.len()));
+                    files.push(None);
+                }
                 JournalEntry::Result {
                     id,
                     encoded,
                     success,
-                } if calls.contains(id) => files.push((encoded, *success)),
+                } if let Some(&(_, at)) = calls.iter().find(|(call, _)| call == id)
+                    && let Some(file) = files.get_mut(at) =>
+                {
+                    *file = Some((encoded, *success));
+                }
                 JournalEntry::Clock { value }
                 | JournalEntry::Random { value }
                 | JournalEntry::Monotonic { value } => numbers.push(*value),
@@ -604,6 +626,7 @@ impl EmbeddedHost {
             held: false,
             results: VecDeque::new(),
             rejected: VecDeque::new(),
+            journaled: VecDeque::new(),
             timers: HashMap::new(),
         });
         Ok(())

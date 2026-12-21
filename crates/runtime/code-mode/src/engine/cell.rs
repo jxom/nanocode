@@ -111,6 +111,7 @@ pub(crate) struct ExecutionState {
     exited: Option<Option<String>>,
     started: Instant,
     monotonic_base: f64,
+    workspace_call: Option<u64>,
 }
 
 struct Replay {
@@ -155,6 +156,7 @@ impl ExecutionState {
             exited: None,
             started: nanocode_platform::now(),
             monotonic_base: 0.0,
+            workspace_call: None,
         }
     }
 
@@ -200,6 +202,7 @@ impl ExecutionState {
         self.exited = None;
         self.started = nanocode_platform::now();
         self.monotonic_base = monotonic_base;
+        self.workspace_call = None;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -491,7 +494,7 @@ impl ExecutionState {
         self.expect(wanted, 0);
     }
 
-    fn workspace(&mut self, input: Value, encoded: String, success: bool) {
+    fn workspace_call(&mut self, input: Value) {
         if !self.journaling() {
             return;
         }
@@ -505,9 +508,15 @@ impl ExecutionState {
             input,
             host: true,
         };
-        if matches!(self.expect(call, weight), Expectation::Diverged) {
-            return;
+        if !matches!(self.expect(call, weight), Expectation::Diverged) {
+            self.workspace_call = Some(id);
         }
+    }
+
+    fn workspace_result(&mut self, encoded: String, success: bool) {
+        let Some(id) = self.workspace_call.take() else {
+            return;
+        };
         let weight = encoded.len();
         self.expect(
             JournalEntry::Result {
