@@ -2878,8 +2878,20 @@ fn held(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Crash {
+    AtCall,
+    AtCheckpoint,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Until(Crash),
+    Restored(Option<u64>),
+}
+
 enum Ran {
-    Called(u64),
+    Crashed(Option<u64>),
     Done {
         stored: HashMap<String, Arc<serde_json::value::RawValue>>,
         detail: Option<String>,
@@ -2887,13 +2899,14 @@ enum Ran {
 }
 
 /// Runs code as a journaled connected cell with tools.w, a tools.v whose schema needs x, and
-/// view_image as its image reader. It stops at the first w call, or, given that call's id,
-/// answers it and runs the cell to its end.
+/// view_image as its image reader. A first run stops at the crash: the first w call, or the
+/// checkpoint at its first node:fs write. A restored run answers the w call, the replayed one
+/// given its id, and runs the cell to its end.
 async fn journaled_cell(
     files: Rc<dyn FileSystem>,
     code: String,
     journaling: CellJournaling,
-    called: Option<u64>,
+    run: Run,
 ) -> Result<Ran, String> {
     let schema =
         json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]});
@@ -2914,16 +2927,23 @@ async fn journaled_cell(
         Some(journaling),
         interrupt,
     )?;
-    if let Some(id) = called {
-        let body = answer(&files, &json!({ "op": "read", "path": JOURNALED })).await?;
-        host.send_tool_result(1, id, body.to_string(), true)?;
+    let read = json!({ "op": "read", "path": JOURNALED });
+    if let Run::Restored(Some(id)) = run {
+        host.send_tool_result(1, id, answer(&files, &read).await?.to_string(), true)?;
     }
     let mut detail = None;
     loop {
         match host.read_event().await? {
-            RuntimeEvent::ToolCall { id, name, .. } if name == "w" && called.is_none() => {
-                return Ok(Ran::Called(id));
+            RuntimeEvent::Waiting { .. } if run == Run::Until(Crash::AtCheckpoint) => {
+                return Ok(Ran::Crashed(None));
             }
+            RuntimeEvent::ToolCall { id, name, .. } if name == "w" => match run {
+                Run::Until(Crash::AtCall) => return Ok(Ran::Crashed(Some(id))),
+                Run::Restored(None) => {
+                    host.send_tool_result(1, id, answer(&files, &read).await?.to_string(), true)?;
+                }
+                _ => return Err(format!("the cell called w at {id} unexpectedly")),
+            },
             RuntimeEvent::ToolCall {
                 id, name, input, ..
             } if name == "view_image" => {
@@ -2934,7 +2954,7 @@ async fn journaled_cell(
                 host.send_tool_result(1, id, Value::from(PIXEL).to_string(), true)?;
             }
             RuntimeEvent::ToolCall { name, input, .. } => {
-                return Err(format!("the restored cell called {name} {input} again"));
+                return Err(format!("the cell called {name} {input} unexpectedly"));
             }
             RuntimeEvent::Done { stored, .. } => return Ok(Ran::Done { stored, detail }),
             RuntimeEvent::Error { message, .. } => {
@@ -2982,12 +3002,13 @@ struct Restored {
     journal: SharedJournal,
 }
 
-/// Runs code as a journaled connected cell over files up to its tool call, then restores it
-/// on a fresh host from the first run's journal and runs it to its end.
+/// Runs code as a journaled connected cell over files up to the crash, then restores it on a
+/// fresh host from the first run's journal and runs it to its end.
 fn restore(
     rng: &mut Rng,
     files: &Rc<dyn FileSystem>,
     code: &str,
+    crash: Crash,
     mutation: WorkspaceCrashMutation,
 ) -> Result<Restored, String> {
     let journal = SharedJournal::new();
@@ -2996,9 +3017,14 @@ fn restore(
         replay: None,
         started_at_ms: None,
     };
-    let job = journaled_cell(files.clone(), code.to_owned(), journaling, None);
-    let Ran::Called(id) = one(in_workspace(files.clone(), job), rng)?? else {
-        return Err("the journaled cell finished before its tool call".to_owned());
+    let job = journaled_cell(
+        files.clone(),
+        code.to_owned(),
+        journaling,
+        Run::Until(crash),
+    );
+    let Ran::Crashed(call) = one(in_workspace(files.clone(), job), rng)?? else {
+        return Err("the journaled cell finished before its crash".to_owned());
     };
     let replay = Some(restoring(&journal, mutation)?);
     let recorded = replay.iter().flatten().find_map(|entry| match entry {
@@ -3011,7 +3037,12 @@ fn restore(
         replay,
         started_at_ms: None,
     };
-    let job = journaled_cell(files.clone(), code.to_owned(), journaling, Some(id));
+    let job = journaled_cell(
+        files.clone(),
+        code.to_owned(),
+        journaling,
+        Run::Restored(call),
+    );
     match one(in_workspace(files.clone(), job), rng)?? {
         Ran::Done { stored, detail } => Ok(Restored {
             stored,
@@ -3019,15 +3050,49 @@ fn restore(
             recorded,
             journal,
         }),
-        Ran::Called(_) => Err("the restored cell stopped at its tool call again".to_owned()),
+        Ran::Crashed(_) => Err("the restored cell stopped at its crash again".to_owned()),
     }
 }
 
-/// A crash at a journaled connected cell's tool call, restored on a fresh host from the
-/// journal: the node:fs append before the call replays its recorded reply without reaching
-/// the file again, performance.now() never falls below a recorded reading and the journal
-/// holds what the cell read, a schema-invalid call rejects into the cell's catch, and
-/// image(path, 'original') asks view_image for the original.
+/// Checks what a restored cell read and reported: performance.now() never falls below a
+/// recorded reading and the journal holds what the cell read, the first write reports an
+/// unknown outcome exactly when the crash came at its checkpoint, a schema-invalid call
+/// rejects into the cell's catch, and image(path, 'original') asks view_image for the original.
+fn readings(restored: Restored, crash: Crash) -> Result<(), String> {
+    let (t0, t1, caught, unknown): (f64, f64, String, String) = restored
+        .stored
+        .get("t")
+        .and_then(|t| serde_json::from_str(t.get()).ok())
+        .ok_or("the restored cell stored no readings")?;
+    let entries = restored.journal.entries().unwrap_or_default();
+    let read = entries.into_iter().rev().find_map(|entry| match entry {
+        JournalEntry::Monotonic { value } => Some(value),
+        _ => None,
+    });
+    let replayed = crash == Crash::AtCheckpoint || Some(t0) == restored.recorded;
+    if !replayed || t1 < t0 || read != Some(t1) {
+        return Err(format!(
+            "performance.now() read {t0} then {t1} after replaying {:?}, and the journal holds {read:?}",
+            restored.recorded
+        ));
+    }
+    if unknown.contains("outcome is unknown") != (crash == Crash::AtCheckpoint) {
+        return Err(format!("the first write reported {unknown:?}"));
+    }
+    if !caught.contains("Invalid arguments for tool v") {
+        return Err(format!("the invalid call rejected with {caught:?}"));
+    }
+    if restored.detail.as_deref() != Some("original") {
+        let detail = restored.detail;
+        return Err(format!("view_image read pic.png with detail {detail:?}"));
+    }
+    Ok(())
+}
+
+/// A crash in a journaled connected cell, at its tool call or at the checkpoint before its
+/// first node:fs write, restored on a fresh host from the journal. A write the journal answers
+/// replays its reply without reaching the file again, and a write whose checkpoint the crash
+/// interrupted reports an unknown outcome instead of running.
 fn journaled(
     rng: &mut Rng,
     stats: &mut WorkspaceCrashStats,
@@ -3035,6 +3100,11 @@ fn journaled(
     shape: &mut String,
     mutation: WorkspaceCrashMutation,
 ) -> Result<(), String> {
+    let crash = if rng.chance(HALF_PPM) {
+        Crash::AtCall
+    } else {
+        Crash::AtCheckpoint
+    };
     let first = words(rng, 4);
     let (before, after) = (
         format!("<b{}>", words(rng, 2)),
@@ -3043,49 +3113,32 @@ fn journaled(
     let path = Value::from(absolute(JOURNALED));
     let (b, a) = (Value::from(before.as_str()), Value::from(after.as_str()));
     let code = format!(
-        "const fs = require(\"node:fs\");\nfs.appendFileSync({path}, {b});\nconst t0 = performance.now();\nawait tools.w({{ op: \"read\", path: \"{JOURNALED}\" }});\nfs.appendFileSync({path}, {a});\nlet caught = \"\";\ntry {{ await tools.v({{}}); }} catch (error) {{ caught = String(error); }}\nimage(\"pic.png\", \"original\");\nstore(\"t\", [t0, performance.now(), caught]);\n"
+        "const fs = require(\"node:fs\");\nlet unknown = \"\";\ntry {{ fs.appendFileSync({path}, {b}); }} catch (error) {{ unknown = error.message; }}\nconst t0 = performance.now();\nawait tools.w({{ op: \"read\", path: \"{JOURNALED}\" }});\nfs.appendFileSync({path}, {a});\nlet caught = \"\";\ntry {{ await tools.v({{}}); }} catch (error) {{ caught = String(error); }}\nimage(\"pic.png\", \"original\");\nstore(\"t\", [t0, performance.now(), caught, unknown]);\n"
     );
     let inner = Arc::new(MemStore::new());
     let files = one(open(Dying::new(inner.clone(), None)), rng)??;
     one(setup(files.clone(), vec![(JOURNALED, first.clone())]), rng)??;
     let files: Rc<dyn FileSystem> = Rc::new(files);
-    let _ = write!(shape, " journaled");
-    let restored = restore(rng, &files, &code, mutation).map_err(|e| format!("journaled: {e}"))?;
+    let label = match crash {
+        Crash::AtCall => "call",
+        Crash::AtCheckpoint => "checkpoint",
+    };
+    let _ = write!(shape, " journaled={label}");
+    let restored = restore(rng, &files, &code, crash, mutation)
+        .and_then(|restored| readings(restored, crash))
+        .map_err(|e| format!("journaled at {label}: {e}"));
     drop(files);
+    restored?;
     stats.resumed += 1;
-    let (t0, t1, caught): (f64, f64, String) = restored
-        .stored
-        .get("t")
-        .and_then(|t| serde_json::from_str(t.get()).ok())
-        .ok_or("journaled: the restored cell stored no readings")?;
-    let entries = restored.journal.entries().unwrap_or_default();
-    let read = entries.into_iter().rev().find_map(|entry| match entry {
-        JournalEntry::Monotonic { value } => Some(value),
-        _ => None,
-    });
-    if Some(t0) != restored.recorded || t1 < t0 || read != Some(t1) {
-        return Err(format!(
-            "journaled: performance.now() read {t0} then {t1} after replaying {:?}, and the journal holds {read:?}",
-            restored.recorded
-        ));
-    }
-    if !caught.contains("Invalid arguments for tool v") {
-        return Err(format!(
-            "journaled: the invalid call rejected with {caught:?}"
-        ));
-    }
-    if restored.detail.as_deref() != Some("original") {
-        let detail = restored.detail;
-        return Err(format!(
-            "journaled: view_image read pic.png with detail {detail:?}"
-        ));
-    }
     let contents = reopened(&inner, rng, digest)?;
-    let done = format!("{first}{before}{after}");
+    let done = match crash {
+        Crash::AtCall => format!("{first}{before}{after}"),
+        Crash::AtCheckpoint => format!("{first}{after}"),
+    };
     if lossy(contents.get(&keyed(JOURNALED))).as_ref() != Some(&done) {
         let held = texts(&contents);
         return Err(format!(
-            "journaled: the restored cell left {held:?}, not {done:?}"
+            "journaled at {label}: the restored cell left {held:?}, not {done:?}"
         ));
     }
     Ok(())
