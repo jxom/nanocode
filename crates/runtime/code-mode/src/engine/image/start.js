@@ -1,5 +1,5 @@
 const emptyTools = Object.freeze([]);
-let recordBytes, sync, root;
+let recordBytes, sync, root, files;
 if (globalThis.__zembedBind) {
   const { parse, stringify } = JSON;
   globalThis.__zembedBind = callback => {
@@ -41,6 +41,15 @@ if (globalThis.__zembedBind) {
       if (fatal !== true || !(error instanceof TypeError)) throw error;
       throw new TypeError('The encoded data was not valid utf-8');
     }
+  };
+  let file = 0;
+  const recordFile = input => {
+    const [data, ok] = file < files.length
+      ? files[file++]
+      : [sync(stringify(['fs', input])) || ''];
+    emit('W' + stringify({ input, data, ok: ok ?? !!data }));
+    if (!data) throw new Error('Host operation denied');
+    return parse(data);
   };
   const take = value => {
     const id = typeof value === 'number' ? value : 0;
@@ -88,7 +97,7 @@ if (globalThis.__zembedBind) {
   Object.defineProperty(globalThis, '__zembedHost', { value(op, input) {
     if (op === 'bytes') return recordBytes ? recordBytes(input, draw) : draw(input);
     if (root && op === 'info') return { cwd: root, connected: true, append: true };
-    if (root && op === 'fs') return request(op, input);
+    if (root && op === 'fs') return files ? recordFile(input) : request(op, input);
     const workspace = globalThis.__nanocodeNodeWorkspace;
     if (op === 'info') {
       if (typeof workspace !== 'function') return {};
@@ -142,6 +151,7 @@ globalThis.__nanocodeStart = function (prelude) {
   globalThis.ALL_TOOLS = tools.length ? Object.freeze(visible) : emptyTools;
   if (numbers) {
     const bytes = context.bytes;
+    files = context.files;
     journal(numbers, emit, Date, Math.random, clock, context.base);
     let next = 0;
     recordBytes = (length, live) => {

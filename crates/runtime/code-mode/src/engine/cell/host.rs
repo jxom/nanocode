@@ -1,6 +1,6 @@
 use super::{
-    CellJournaling, CellTools, ExecutionState, JournalEntry, Replaying, RuntimeEvent, cell_memory,
-    without_data_urls,
+    CellJournaling, CellTools, ExecutionState, JournalEntry, Replaying, RuntimeEvent,
+    WORKSPACE_TOOL, cell_memory, without_data_urls,
 };
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -102,6 +102,13 @@ const fn random() -> Option<zembed::Random> {
 
 type Store = HashMap<String, Arc<RawValue>>;
 
+#[derive(serde::Deserialize)]
+struct WorkspaceCall {
+    input: Value,
+    data: String,
+    ok: bool,
+}
+
 #[derive(serde::Serialize)]
 struct StartContext<'a> {
     tools: &'a RawValue,
@@ -109,6 +116,7 @@ struct StartContext<'a> {
     bytes: Vec<&'a Vec<u8>>,
     root: Option<&'a str>,
     base: f64,
+    files: Vec<(&'a String, bool)>,
 }
 
 struct Machine {
@@ -319,6 +327,11 @@ impl Machine {
                         let weight = data.len();
                         state.expect(JournalEntry::Bytes { data }, weight);
                     }
+                    Some(("W", v)) => {
+                        let call: WorkspaceCall =
+                            serde_json::from_str(v).map_err(|e| e.to_string())?;
+                        state.workspace(call.input, call.data, call.ok);
+                    }
                     Some(("N", v)) => state.send(RuntimeEvent::Notify {
                         cell_id,
                         text: without_data_urls(v.to_owned()),
@@ -496,8 +509,21 @@ impl EmbeddedHost {
             .map_err(|e| e.to_string())?;
         let mut numbers = Vec::new();
         let mut bytes = Vec::new();
+        let mut calls = Vec::new();
+        let mut files = Vec::new();
         for entry in self.state.replay.iter().flat_map(|r| &r.entries) {
             match entry {
+                JournalEntry::Call {
+                    id,
+                    name,
+                    host: true,
+                    ..
+                } if name == WORKSPACE_TOOL => calls.push(*id),
+                JournalEntry::Result {
+                    id,
+                    encoded,
+                    success,
+                } if calls.contains(id) => files.push((encoded, *success)),
                 JournalEntry::Clock { value }
                 | JournalEntry::Random { value }
                 | JournalEntry::Monotonic { value } => numbers.push(*value),
@@ -516,6 +542,7 @@ impl EmbeddedHost {
             bytes,
             root,
             base: self.state.monotonic_base,
+            files,
         })
         .map_err(|e| e.to_string())?;
         let mut script = String::new();

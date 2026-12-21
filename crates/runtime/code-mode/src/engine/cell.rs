@@ -132,6 +132,7 @@ pub(crate) enum Replaying {
 }
 
 const PENDING_TEXT_BYTES: usize = 64 * 1024;
+const WORKSPACE_TOOL: &str = "ws";
 
 impl ExecutionState {
     pub(crate) fn new() -> Self {
@@ -488,6 +489,34 @@ impl ExecutionState {
             _ => JournalEntry::Random { value },
         };
         self.expect(wanted, 0);
+    }
+
+    fn workspace(&mut self, input: Value, encoded: String, success: bool) {
+        if !self.journaling() {
+            return;
+        }
+        let id = self.next_tool_id;
+        self.next_tool_id = self.next_tool_id.saturating_add(1);
+        let weight = WORKSPACE_TOOL.len().saturating_add(input.to_string().len());
+        let name = WORKSPACE_TOOL.to_owned();
+        let call = JournalEntry::Call {
+            id,
+            name,
+            input,
+            host: true,
+        };
+        if matches!(self.expect(call, weight), Expectation::Diverged) {
+            return;
+        }
+        let weight = encoded.len();
+        self.expect(
+            JournalEntry::Result {
+                id,
+                encoded,
+                success,
+            },
+            weight,
+        );
     }
 
     pub(crate) fn bind_tool(&mut self, id: u64, call: CallId) {
