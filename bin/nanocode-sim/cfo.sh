@@ -229,6 +229,7 @@ default_table='
 1 canary_workspace_crash_stale_surfaces canary:200 --scenario workspace_crash --mutation stale_surfaces
 1 canary_workspace_crash_seq_rename_copies canary:200 --scenario workspace_crash --mutation seq_rename_copies
 1 canary_workspace_crash_held_redirect_appends canary:200 --scenario workspace_crash --mutation held_redirect_appends
+1 canary_workspace_crash_journal_drops_workspace canary:200 --scenario workspace_crash --mutation journal_drops_workspace
 8 workspace_sql pass --scenario workspace_sql
 1 canary_workspace_sql_stale_read_skips_reload canary:400 --scenario workspace_sql --mutation stale_read_skips_reload
 1 canary_workspace_sql_sweep_ignores_refs canary:200 --scenario workspace_sql --mutation sweep_ignores_refs

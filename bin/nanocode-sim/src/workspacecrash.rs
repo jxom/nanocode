@@ -77,7 +77,10 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use nanocode_code_mode::engine::{CellTools, EmbeddedHost, Interrupt, RuntimeEvent, backend};
+use nanocode_code_mode::engine::{
+    CellJournaling, CellTools, EmbeddedHost, Interrupt, JournalEntry, RuntimeEvent, SharedJournal,
+    backend,
+};
 use nanocode_durability_core::StoreFuture;
 use nanocode_shell::{
     Commands, Config as ShellConfig, Credentials, Ended, Fetch, FileDownload, FileSystem,
@@ -163,6 +166,9 @@ const SEQ: [&str; 4] = ["s0.txt", "s1.txt", "d/s2.txt", "d/s3.txt"];
 const SEQ_MIN: u64 = 3;
 const SEQ_MAX: u64 = 8;
 const HELD: &str = "h.txt";
+const JOURNALED: &str = "j.txt";
+const RECORDED_RUN_MS: f64 = 3_600_000.0;
+const PIXEL: &str = "data:image/png;base64,iVBORw0KGgo=";
 const REDIRECT_MAX: u64 = 3;
 const GIT_ENV: &str = "export GIT_AUTHOR_NAME=Agent GIT_AUTHOR_EMAIL=agent@sim GIT_COMMITTER_NAME=Agent GIT_COMMITTER_EMAIL=agent@sim";
 
@@ -182,10 +188,11 @@ pub enum WorkspaceCrashMutation {
     AtomicReplaceRemovesTarget,
     SeqRenameCopies,
     HeldRedirectAppends,
+    JournalDropsWorkspace,
 }
 
 impl WorkspaceCrashMutation {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::None,
         Self::TornCommit,
         Self::BackendFailureAcked,
@@ -200,6 +207,7 @@ impl WorkspaceCrashMutation {
         Self::AtomicReplaceRemovesTarget,
         Self::SeqRenameCopies,
         Self::HeldRedirectAppends,
+        Self::JournalDropsWorkspace,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -224,6 +232,7 @@ impl WorkspaceCrashMutation {
             Self::AtomicReplaceRemovesTarget => "atomic_replace_removes_target",
             Self::SeqRenameCopies => "seq_rename_copies",
             Self::HeldRedirectAppends => "held_redirect_appends",
+            Self::JournalDropsWorkspace => "journal_drops_workspace",
         }
     }
 
@@ -250,7 +259,8 @@ impl WorkspaceCrashMutation {
             | Self::ManyMoveRemovesFirst
             | Self::AtomicReplaceRemovesTarget
             | Self::SeqRenameCopies
-            | Self::HeldRedirectAppends => FsRule::None,
+            | Self::HeldRedirectAppends
+            | Self::JournalDropsWorkspace => FsRule::None,
         }
     }
 
@@ -1068,10 +1078,14 @@ thread_local! {
 }
 
 async fn bridged(files: Rc<dyn FileSystem>, code: String) -> Said {
-    let mut cell = std::pin::pin!(cell_with(files.clone(), code, true));
+    in_workspace(files.clone(), cell_with(files, code, true)).await
+}
+
+async fn in_workspace<T>(files: Rc<dyn FileSystem>, job: impl Future<Output = T>) -> T {
+    let mut job = std::pin::pin!(job);
     std::future::poll_fn(|cx| {
         let previous = WORKSPACE.replace(Some(files.clone()));
-        let result = cell.as_mut().poll(cx);
+        let result = job.as_mut().poll(cx);
         WORKSPACE.set(previous);
         result
     })
@@ -2864,6 +2878,219 @@ fn held(
     Ok(())
 }
 
+enum Ran {
+    Called(u64),
+    Done {
+        stored: HashMap<String, Arc<serde_json::value::RawValue>>,
+        detail: Option<String>,
+    },
+}
+
+/// Runs code as a journaled connected cell with tools.w, a tools.v whose schema needs x, and
+/// view_image as its image reader. It stops at the first w call, or, given that call's id,
+/// answers it and runs the cell to its end.
+async fn journaled_cell(
+    files: Rc<dyn FileSystem>,
+    code: String,
+    journaling: CellJournaling,
+    called: Option<u64>,
+) -> Result<Ran, String> {
+    let schema =
+        json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]});
+    let tools = CellTools::encode(&[
+        json!({ "kind": "function", "name": "w", "tool_name": "w" }),
+        json!({ "kind": "function", "name": "v", "tool_name": "v", "input_schema": schema }),
+        json!({ "kind": "function", "name": "view_image", "image_reader": "path" }),
+    ])?;
+    let mut host = EmbeddedHost::spawn()?.with_workspace(ROOT.to_owned(), Arc::new(Storage));
+    let tools = Arc::new(tools);
+    let interrupt = Interrupt::new();
+    host.start_cell(
+        1,
+        &code,
+        HashMap::new(),
+        tools,
+        None,
+        Some(journaling),
+        interrupt,
+    )?;
+    if let Some(id) = called {
+        let body = answer(&files, &json!({ "op": "read", "path": JOURNALED })).await?;
+        host.send_tool_result(1, id, body.to_string(), true)?;
+    }
+    let mut detail = None;
+    loop {
+        match host.read_event().await? {
+            RuntimeEvent::ToolCall { id, name, .. } if name == "w" && called.is_none() => {
+                return Ok(Ran::Called(id));
+            }
+            RuntimeEvent::ToolCall {
+                id, name, input, ..
+            } if name == "view_image" => {
+                detail = input
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                host.send_tool_result(1, id, Value::from(PIXEL).to_string(), true)?;
+            }
+            RuntimeEvent::ToolCall { name, input, .. } => {
+                return Err(format!("the restored cell called {name} {input} again"));
+            }
+            RuntimeEvent::Done { stored, .. } => return Ok(Ran::Done { stored, detail }),
+            RuntimeEvent::Error { message, .. } => {
+                return Err(format!("the cell failed: {message}"));
+            }
+            RuntimeEvent::Diverged { reason, .. } => {
+                return Err(format!("the restored cell diverged: {reason}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The journal of a first run that read performance.now() RECORDED_RUN_MS later than it did,
+/// without its node:fs calls under journal_drops_workspace.
+fn restoring(
+    journal: &SharedJournal,
+    mutation: WorkspaceCrashMutation,
+) -> Result<Vec<JournalEntry>, String> {
+    let mut entries = journal
+        .entries()
+        .ok_or("the first run's journal overflowed")?;
+    let mut dropped = Vec::new();
+    entries.retain_mut(|entry| match entry {
+        JournalEntry::Monotonic { value } => {
+            *value += RECORDED_RUN_MS;
+            true
+        }
+        JournalEntry::Call { id, name, .. }
+            if name == "ws" && mutation == WorkspaceCrashMutation::JournalDropsWorkspace =>
+        {
+            dropped.push(*id);
+            false
+        }
+        JournalEntry::Result { id, .. } => !dropped.contains(id),
+        _ => true,
+    });
+    Ok(entries)
+}
+
+struct Restored {
+    stored: HashMap<String, Arc<serde_json::value::RawValue>>,
+    detail: Option<String>,
+    recorded: Option<f64>,
+    journal: SharedJournal,
+}
+
+/// Runs code as a journaled connected cell over files up to its tool call, then restores it
+/// on a fresh host from the first run's journal and runs it to its end.
+fn restore(
+    rng: &mut Rng,
+    files: &Rc<dyn FileSystem>,
+    code: &str,
+    mutation: WorkspaceCrashMutation,
+) -> Result<Restored, String> {
+    let journal = SharedJournal::new();
+    let journaling = CellJournaling {
+        journal: journal.clone(),
+        replay: None,
+        started_at_ms: None,
+    };
+    let job = journaled_cell(files.clone(), code.to_owned(), journaling, None);
+    let Ran::Called(id) = one(in_workspace(files.clone(), job), rng)?? else {
+        return Err("the journaled cell finished before its tool call".to_owned());
+    };
+    let replay = Some(restoring(&journal, mutation)?);
+    let recorded = replay.iter().flatten().find_map(|entry| match entry {
+        JournalEntry::Monotonic { value } => Some(*value),
+        _ => None,
+    });
+    let journal = SharedJournal::new();
+    let journaling = CellJournaling {
+        journal: journal.clone(),
+        replay,
+        started_at_ms: None,
+    };
+    let job = journaled_cell(files.clone(), code.to_owned(), journaling, Some(id));
+    match one(in_workspace(files.clone(), job), rng)?? {
+        Ran::Done { stored, detail } => Ok(Restored {
+            stored,
+            detail,
+            recorded,
+            journal,
+        }),
+        Ran::Called(_) => Err("the restored cell stopped at its tool call again".to_owned()),
+    }
+}
+
+/// A crash at a journaled connected cell's tool call, restored on a fresh host from the
+/// journal: the node:fs append before the call replays its recorded reply without reaching
+/// the file again, performance.now() never falls below a recorded reading and the journal
+/// holds what the cell read, a schema-invalid call rejects into the cell's catch, and
+/// image(path, 'original') asks view_image for the original.
+fn journaled(
+    rng: &mut Rng,
+    stats: &mut WorkspaceCrashStats,
+    digest: &mut u64,
+    shape: &mut String,
+    mutation: WorkspaceCrashMutation,
+) -> Result<(), String> {
+    let first = words(rng, 4);
+    let (before, after) = (
+        format!("<b{}>", words(rng, 2)),
+        format!("<a{}>", words(rng, 2)),
+    );
+    let path = Value::from(absolute(JOURNALED));
+    let (b, a) = (Value::from(before.as_str()), Value::from(after.as_str()));
+    let code = format!(
+        "const fs = require(\"node:fs\");\nfs.appendFileSync({path}, {b});\nconst t0 = performance.now();\nawait tools.w({{ op: \"read\", path: \"{JOURNALED}\" }});\nfs.appendFileSync({path}, {a});\nlet caught = \"\";\ntry {{ await tools.v({{}}); }} catch (error) {{ caught = String(error); }}\nimage(\"pic.png\", \"original\");\nstore(\"t\", [t0, performance.now(), caught]);\n"
+    );
+    let inner = Arc::new(MemStore::new());
+    let files = one(open(Dying::new(inner.clone(), None)), rng)??;
+    one(setup(files.clone(), vec![(JOURNALED, first.clone())]), rng)??;
+    let files: Rc<dyn FileSystem> = Rc::new(files);
+    let _ = write!(shape, " journaled");
+    let restored = restore(rng, &files, &code, mutation).map_err(|e| format!("journaled: {e}"))?;
+    drop(files);
+    stats.resumed += 1;
+    let (t0, t1, caught): (f64, f64, String) = restored
+        .stored
+        .get("t")
+        .and_then(|t| serde_json::from_str(t.get()).ok())
+        .ok_or("journaled: the restored cell stored no readings")?;
+    let entries = restored.journal.entries().unwrap_or_default();
+    let read = entries.into_iter().rev().find_map(|entry| match entry {
+        JournalEntry::Monotonic { value } => Some(value),
+        _ => None,
+    });
+    if Some(t0) != restored.recorded || t1 < t0 || read != Some(t1) {
+        return Err(format!(
+            "journaled: performance.now() read {t0} then {t1} after replaying {:?}, and the journal holds {read:?}",
+            restored.recorded
+        ));
+    }
+    if !caught.contains("Invalid arguments for tool v") {
+        return Err(format!(
+            "journaled: the invalid call rejected with {caught:?}"
+        ));
+    }
+    if restored.detail.as_deref() != Some("original") {
+        let detail = restored.detail;
+        return Err(format!(
+            "journaled: view_image read pic.png with detail {detail:?}"
+        ));
+    }
+    let contents = reopened(&inner, rng, digest)?;
+    let done = format!("{first}{before}{after}");
+    if lossy(contents.get(&keyed(JOURNALED))).as_ref() != Some(&done) {
+        let held = texts(&contents);
+        return Err(format!(
+            "journaled: the restored cell left {held:?}, not {done:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// One crash point per seed: mid-append, mid-checkout or across a rename.
 fn points(
     rng: &mut Rng,
@@ -2914,6 +3141,10 @@ fn simulate(seed: u64, mutation: WorkspaceCrashMutation) -> WorkspaceCrashOutcom
         .and_then(|()| {
             let mut rng = Rng::derive(seed, "workspace_crash_held");
             held(&mut rng, &mut stats, &mut digest, &mut shape)
+        })
+        .and_then(|()| {
+            let mut rng = Rng::derive(seed, "workspace_crash_journaled");
+            journaled(&mut rng, &mut stats, &mut digest, &mut shape, mutation)
         })
         .err();
     fs_sim::mutate(FsRule::None);
