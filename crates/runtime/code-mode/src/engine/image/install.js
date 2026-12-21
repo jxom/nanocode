@@ -17,11 +17,16 @@ function install(g) {
         if (typeof path === 'string' && path && !item?.file_id && !/^[a-z][\w+.-]*:/i.test(path)) {
             const reader = definitions.find(tool => tool.image_reader)
             if (reader) {
-                const result = g.tools[reader.name]({ [reader.image_reader]: path })
+                const effective = detail ?? item.detail
+                const args = { [reader.image_reader]: path }
+                const hint = typeof effective === 'string' ? effective.toLowerCase() : undefined
+                const viewImage = (reader.tool_name ?? reader.name) === 'view_image'
+                if (viewImage && (hint === 'high' || hint === 'original')) args.detail = hint
+                const result = g.tools[reader.name](args)
                 pending = Promise.all([pending, result]).then(([, response]) => {
                     const images = response.content ?? response
                     for (const value of Array.isArray(images) ? images : [images]) {
-                        content(normalizeImage(value, detail ?? item.detail))
+                        content(normalizeImage(value, effective))
                     }
                 })
                 return
