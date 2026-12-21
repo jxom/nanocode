@@ -57,10 +57,25 @@ fn main() -> io::Result<()> {
             "-Dcore-host-blocks",
             "-Doptimize=ReleaseFast",
         ]);
-    } else if env::var_os("HOST") == env::var_os("TARGET") {
-        zig.args(["-Dcpu=baseline", "-Doptimize=ReleaseSafe"]);
     } else {
-        return Err(io::Error::other("unsupported zembed target"));
+        zig.args(["-Dcpu=baseline", "-Doptimize=ReleaseSafe"]);
+        let target = env::var("TARGET").map_err(io::Error::other)?;
+        if env::var("HOST").map_err(io::Error::other)? != target {
+            let zig_target = match target.as_str() {
+                "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
+                "aarch64-unknown-linux-gnu" => "aarch64-linux-gnu",
+                "x86_64-apple-darwin" => "x86_64-macos.11.0",
+                "aarch64-apple-darwin" => "aarch64-macos.11.0",
+                "x86_64-pc-windows-msvc" => "x86_64-windows-msvc",
+                "aarch64-pc-windows-msvc" => "aarch64-windows-msvc",
+                _ => {
+                    return Err(io::Error::other(format!(
+                        "no Zig target for Zembed's core on {target}"
+                    )));
+                }
+            };
+            zig.arg(format!("-Dtarget={zig_target}"));
+        }
     }
     let status = zig
         .arg(format!("-Dimage-script={}", image.display()))
